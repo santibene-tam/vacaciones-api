@@ -10,6 +10,7 @@ import {
   approveLeave,
   rejectLeave,
   cancelLeave,
+  setCertificate,
 } from '../controllers/leaves.controller';
 
 const router = Router();
@@ -31,5 +32,6 @@ router.get('/:id', getLeaveById);
 router.put('/:id/approve', approveLeave);
 router.put('/:id/reject', rejectLeave);
 router.put('/:id/cancel', cancelLeave);
+router.put('/:id/certificate', setCertificate);
 
 export default router;

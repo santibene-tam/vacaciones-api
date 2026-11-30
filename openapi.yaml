@@ -763,10 +763,16 @@ paths:
     put:
       tags: [Leaves]
       operationId: cancelLeave
-      summary: Cancelar licencia (dueño o RR. HH.)
+      summary: Cancelar licencia (dueño si PENDING; solo RR. HH. si APPROVED)
       description: |
         Soft-delete: status → CANCELLED. Debe estar PENDING o APPROVED y la
-        startDate tiene que ser futura. API key requiere `cancelledBy` en el body.
+        startDate tiene que ser futura.
+
+        **PENDING**: puede cancelar el dueño o RR. HH.
+        **APPROVED**: solo RR. HH. Si el dueño intenta, se devuelve
+        403 `APPROVED_LEAVE_NEEDS_HR`.
+
+        API key requiere `cancelledBy` en el body.
       parameters:
         - in: path
           name: id
@@ -794,11 +800,62 @@ paths:
         '400':
           $ref: '#/components/responses/LeaveBadRequest'
         '403':
-          description: El actor no es el dueño ni RR. HH.
+          description: El actor no puede cancelar (no es dueño ni RR. HH., o es APPROVED y no es RR. HH.)
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Error'
+                $ref: '#/components/schemas/LeaveError'
+        '404':
+          $ref: '#/components/responses/LeaveNotFound'
+        '409':
+          $ref: '#/components/responses/LeaveConflict'
+
+  /api/leaves/{id}/certificate:
+    put:
+      tags: [Leaves]
+      operationId: setLeaveCertificate
+      summary: Adjuntar o reemplazar el link del certificado (solo RR. HH.)
+      description: |
+        RR. HH. carga manualmente el link al certificado alojado en Drive.
+        Permitido en estados PENDING y APPROVED; rechazado en REJECTED y
+        CANCELLED. Es idempotente: reemplaza el link anterior si existe.
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [certificateUrl]
+              properties:
+                certificateUrl:
+                  type: string
+                  format: uri
+                  description: URL del certificado (debe empezar con http:// o https://).
+                hrApproverEmail:
+                  type: string
+                  format: email
+                  description: |
+                    **Solo API key.** Email de RR. HH. en cuyo nombre se adjunta.
+      responses:
+        '200':
+          description: Certificado adjuntado
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LeaveRequest'
+        '400':
+          $ref: '#/components/responses/LeaveBadRequest'
+        '403':
+          description: El actor no es RR. HH.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LeaveError'
         '404':
           $ref: '#/components/responses/LeaveNotFound'
         '409':
@@ -1454,7 +1511,12 @@ components:
         certificateUrl:
           type: string
           format: uri
-          description: Obligatorio si el tipo requiere certificado (EXAMEN, ENFERMEDAD, MATERNIDAD).
+          description: |
+            **Siempre opcional al crear.** El empleado no adjunta certificado;
+            RR. HH. lo carga manualmente después vía `PUT /api/leaves/{id}/certificate`.
+            `LeaveRule.requiresCertificate` es metadata que el frontend consume
+            para mostrar el hint "enviale el certificado a RR. HH.", no una
+            regla de API.
         source:
           type: string
           enum: [web, slack, api]
@@ -1478,6 +1540,7 @@ components:
         - INVALID_DATE_RANGE
         - INVALID_DAYS
         - MISSING_CERTIFICATE
+        - INVALID_CERTIFICATE_URL
         - ANNUAL_CAP_EXCEEDED
         - MISSING_BUSINESS_DAY
         - OVERLAP
@@ -1485,6 +1548,7 @@ components:
         - MISSING_REJECTION_REASON
         - MISSING_CANCELLED_BY
         - MISSING_HR_EMAIL
+        - APPROVED_LEAVE_NEEDS_HR
 
     LeaveError:
       type: object

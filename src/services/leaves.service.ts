@@ -18,6 +18,7 @@ import {
   isValidDateRange,
   isBusinessDay,
   isDateAfterTodayInBuenosAires,
+  isDateTodayOrAfterInBuenosAires,
   parseDate,
   formatTimestamp,
 } from '../utils/dateUtils';
@@ -134,11 +135,14 @@ class LeavesService {
       );
     }
 
-    // 3) startDate no puede ser en el pasado (idem vacaciones)
-    if (!isDateAfterTodayInBuenosAires(input.startDate)) {
+    // 3) startDate no puede ser en el pasado. Licencias como fallecimiento,
+    //    enfermedad, nacimiento o mudanza tipicamente se piden el mismo dia
+    //    del evento, asi que permitimos "hoy o despues" (a diferencia de
+    //    vacaciones, que exigen una fecha futura).
+    if (!isDateTodayOrAfterInBuenosAires(input.startDate)) {
       throw new LeaveError(
         LeaveErrorCode.INVALID_DATE_RANGE,
-        'La licencia debe comenzar a partir de mañana'
+        'La licencia no puede ser en el pasado'
       );
     }
 
@@ -156,13 +160,9 @@ class LeavesService {
       );
     }
 
-    // 5) Certificado si corresponde
-    if (rule.requiresCertificate && !input.certificateUrl) {
-      throw new LeaveError(
-        LeaveErrorCode.MISSING_CERTIFICATE,
-        `${rule.name} requiere adjuntar certificado (campo certificateUrl)`
-      );
-    }
+    // 5) [Removido] Certificado: RR. HH. lo carga manualmente después vía
+    //    PUT /api/leaves/:id/certificate. El campo rule.requiresCertificate
+    //    sigue siendo metadata que el frontend consume para mostrar el hint.
 
     // 6) Art. 160: debe incluir al menos un día hábil
     if (rule.mustIncludeBusinessDay && !rangeHasBusinessDay(input.startDate, input.endDate)) {
@@ -345,9 +345,12 @@ class LeavesService {
 
   /**
    * Cancela una licencia (soft-delete).
+   *
+   * Reglas:
    *  - Debe existir y estar PENDING o APPROVED
    *  - startDate debe ser futura
-   *  - Actor: dueño o RR. HH.
+   *  - PENDING: cancela dueño o RR. HH.
+   *  - APPROVED: solo RR. HH. (el dueño debe derivar a RR. HH.)
    */
   async cancelLeave(id: string, actorEmail: string): Promise<LeaveRequest> {
     const leave = await this.getById(id);
@@ -371,6 +374,15 @@ class LeavesService {
     const owner = normalizeEmail(leave.employeeEmail);
     const isOwner = actor === owner;
     const isHR = this.isHRApprover(actorEmail);
+
+    // APPROVED solo lo cancela RR. HH.
+    if (leave.status === LeaveStatus.APPROVED && !isHR) {
+      throw new LeaveError(
+        LeaveErrorCode.APPROVED_LEAVE_NEEDS_HR,
+        'Las licencias ya aprobadas solo las puede cancelar RR. HH.'
+      );
+    }
+
     if (!isOwner && !isHR) {
       throw new LeaveError(
         LeaveErrorCode.NOT_OWNER,
@@ -385,6 +397,49 @@ class LeavesService {
       cancelledAt: now,
       cancelledBy: actor,
     };
+    return googleSheetsService.updateLeaveRequest(id, updated);
+  }
+
+  /**
+   * Adjunta o reemplaza el link del certificado de una licencia.
+   *
+   * Solo RR. HH. puede. Permitido en PENDING y APPROVED; rechazado en
+   * REJECTED y CANCELLED (ahí la licencia es una dead letter).
+   */
+  async setCertificate(
+    id: string,
+    url: string,
+    actorEmail: string
+  ): Promise<LeaveRequest> {
+    if (!this.isHRApprover(actorEmail)) {
+      throw new LeaveError(
+        LeaveErrorCode.NOT_HR,
+        'Solo RR. HH. puede adjuntar certificados'
+      );
+    }
+    const trimmed = (url || '').trim();
+    if (!/^https?:\/\/.+/i.test(trimmed)) {
+      throw new LeaveError(
+        LeaveErrorCode.INVALID_CERTIFICATE_URL,
+        'URL de certificado inválida — debe empezar con http:// o https://'
+      );
+    }
+
+    const leave = await this.getById(id);
+    if (!leave) {
+      throw new LeaveError(LeaveErrorCode.NOT_FOUND, 'Licencia no encontrada');
+    }
+    if (
+      leave.status === LeaveStatus.CANCELLED ||
+      leave.status === LeaveStatus.REJECTED
+    ) {
+      throw new LeaveError(
+        LeaveErrorCode.NOT_PENDING,
+        `No se puede adjuntar certificado a una licencia ${leave.status.toLowerCase()}`
+      );
+    }
+
+    const updated: LeaveRequest = { ...leave, certificateUrl: trimmed };
     return googleSheetsService.updateLeaveRequest(id, updated);
   }
 }
