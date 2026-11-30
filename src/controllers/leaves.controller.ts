@@ -24,6 +24,7 @@ const LEAVE_CODE_TO_HTTP: Record<LeaveErrorCode, number> = {
   [LeaveErrorCode.INVALID_DATE_RANGE]: 400,
   [LeaveErrorCode.INVALID_DAYS]: 400,
   [LeaveErrorCode.MISSING_CERTIFICATE]: 400,
+  [LeaveErrorCode.INVALID_CERTIFICATE_URL]: 400,
   [LeaveErrorCode.ANNUAL_CAP_EXCEEDED]: 409,
   [LeaveErrorCode.MISSING_BUSINESS_DAY]: 400,
   [LeaveErrorCode.OVERLAP]: 409,
@@ -31,6 +32,7 @@ const LEAVE_CODE_TO_HTTP: Record<LeaveErrorCode, number> = {
   [LeaveErrorCode.MISSING_REJECTION_REASON]: 400,
   [LeaveErrorCode.MISSING_CANCELLED_BY]: 400,
   [LeaveErrorCode.MISSING_HR_EMAIL]: 400,
+  [LeaveErrorCode.APPROVED_LEAVE_NEEDS_HR]: 403,
 };
 
 function handleLeaveError(error: unknown, res: Response, context: object): void {
@@ -312,6 +314,40 @@ export async function cancelLeave(req: AuthenticatedRequest, res: Response): Pro
     res.status(200).json(cancelled);
   } catch (error) {
     handleLeaveError(error, res, { user: userEmail, actor: actorEmail, leaveId: id });
+  }
+}
+
+/**
+ * PUT /api/leaves/:id/certificate
+ * Solo RR. HH. puede adjuntar o reemplazar el link del certificado al Drive.
+ * JWT: actor = email del token. API key: actor = body.hrApproverEmail (obligatorio).
+ */
+export async function setCertificate(req: AuthenticatedRequest, res: Response): Promise<void> {
+  const userEmail = req.user?.email;
+  const { id } = req.params;
+  if (!userEmail) {
+    res.status(401).json({ error: 'User not authenticated' });
+    return;
+  }
+
+  const hrEmail = resolveHRActor(req);
+  if (!hrEmail) {
+    res.status(400).json({
+      error: 'Falta hrApproverEmail en el body',
+      code: LeaveErrorCode.MISSING_HR_EMAIL,
+    });
+    return;
+  }
+
+  const certificateUrl: string =
+    typeof req.body?.certificateUrl === 'string' ? req.body.certificateUrl : '';
+
+  try {
+    const updated = await leavesService.setCertificate(id, certificateUrl, hrEmail);
+    logger.info({ leaveId: id, hr: hrEmail }, 'Certificate attached to leave');
+    res.status(200).json(updated);
+  } catch (error) {
+    handleLeaveError(error, res, { user: userEmail, leaveId: id, action: 'set-certificate' });
   }
 }
 
