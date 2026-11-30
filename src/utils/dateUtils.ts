@@ -190,6 +190,22 @@ export function isDateAfterTodayInBuenosAires(startDateStr: string): boolean {
 }
 
 /**
+ * Returns true if `startDateStr` (DD/MM/YYYY) is today or later in BA.
+ * Used for leave creation: fallecimiento, enfermedad, nacimiento, etc.
+ * can be requested the same day the event happens.
+ */
+export function isDateTodayOrAfterInBuenosAires(startDateStr: string): boolean {
+  if (!isValidDateFormat(startDateStr)) return false;
+
+  const [day, month, year] = startDateStr.split('/').map(Number);
+  const today = getTodayInBuenosAires();
+
+  if (year !== today.year) return year > today.year;
+  if (month !== today.month) return month > today.month;
+  return day >= today.day;
+}
+
+/**
  * Check if date range is valid (start before end, both in future or present)
  */
 export function isValidDateRange(startDateStr: string, endDateStr: string): boolean {

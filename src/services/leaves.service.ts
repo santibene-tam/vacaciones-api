@@ -18,6 +18,7 @@ import {
   isValidDateRange,
   isBusinessDay,
   isDateAfterTodayInBuenosAires,
+  isDateTodayOrAfterInBuenosAires,
   parseDate,
   formatTimestamp,
 } from '../utils/dateUtils';
@@ -134,11 +135,14 @@ class LeavesService {
       );
     }
 
-    // 3) startDate no puede ser en el pasado (idem vacaciones)
-    if (!isDateAfterTodayInBuenosAires(input.startDate)) {
+    // 3) startDate no puede ser en el pasado. Licencias como fallecimiento,
+    //    enfermedad, nacimiento o mudanza tipicamente se piden el mismo dia
+    //    del evento, asi que permitimos "hoy o despues" (a diferencia de
+    //    vacaciones, que exigen una fecha futura).
+    if (!isDateTodayOrAfterInBuenosAires(input.startDate)) {
       throw new LeaveError(
         LeaveErrorCode.INVALID_DATE_RANGE,
-        'La licencia debe comenzar a partir de mañana'
+        'La licencia no puede ser en el pasado'
       );
     }
 
