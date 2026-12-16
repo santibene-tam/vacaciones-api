@@ -5,6 +5,7 @@ import { getLeaveRule, LEAVE_RULES } from '../config/leaveRules';
 import {
   LeaveRequest,
   CreateLeaveRequestInput,
+  CreateLeaveByAdminInput,
   LeaveStatus,
   LeaveError,
   LeaveErrorCode,
@@ -235,6 +236,7 @@ class LeavesService {
       certificateUrl: input.certificateUrl,
       status: LeaveStatus.PENDING,
       source: input.source || 'api',
+      createdBy: employee.email,
     };
 
     const created = await googleSheetsService.createLeaveRequest(leave);
@@ -242,6 +244,158 @@ class LeavesService {
     logger.info(
       { leaveId: created.id, employee: employeeEmail, type: rule.code, days },
       'Licencia creada'
+    );
+
+    return created;
+  }
+
+  /**
+   * RR. HH. carga una licencia en nombre de otro empleado. Nace APPROVED
+   * directo y bypassa la restricción de "no en el pasado" (el caso típico es
+   * registrar algo que el empleado avisó por fuera, posiblemente ya ocurrido).
+   *
+   * Las validaciones estructurales se mantienen: tipo válido, formato de
+   * fechas, rango válido, cantidad de días coincide con la regla, art. 160,
+   * tope anual, sin solapamientos.
+   */
+  async createLeaveByAdmin(
+    input: CreateLeaveByAdminInput,
+    hrEmail: string
+  ): Promise<LeaveRequest> {
+    if (!this.isHRApprover(hrEmail)) {
+      throw new LeaveError(
+        LeaveErrorCode.NOT_HR,
+        'Solo RR. HH. puede cargar licencias en nombre de otros empleados'
+      );
+    }
+
+    const rule = getLeaveRule(input.leaveType);
+    if (!rule) {
+      throw new LeaveError(
+        LeaveErrorCode.INVALID_TYPE,
+        `Tipo de licencia inválido: ${input.leaveType}`
+      );
+    }
+
+    if (!input.startDate || !input.endDate) {
+      throw new LeaveError(
+        LeaveErrorCode.INVALID_DATE_RANGE,
+        'startDate y endDate son obligatorios'
+      );
+    }
+    if (!isValidDateFormat(input.startDate) || !isValidDateFormat(input.endDate)) {
+      throw new LeaveError(
+        LeaveErrorCode.INVALID_DATE_RANGE,
+        'Fechas en formato DD/MM/YYYY'
+      );
+    }
+    if (!isValidDateRange(input.startDate, input.endDate)) {
+      throw new LeaveError(
+        LeaveErrorCode.INVALID_DATE_RANGE,
+        'endDate debe ser igual o posterior a startDate'
+      );
+    }
+
+    // Días según la unidad de la regla.
+    const days =
+      rule.unit === 'habiles'
+        ? calculateBusinessDays(input.startDate, input.endDate)
+        : countCalendarDays(input.startDate, input.endDate);
+
+    const expected = expectedDays(rule, days);
+    if (!expected.ok) {
+      throw new LeaveError(
+        LeaveErrorCode.INVALID_DAYS,
+        `Esta licencia requiere ${expected.expected}. Enviaste ${days} ${rule.unit}.`
+      );
+    }
+
+    if (rule.mustIncludeBusinessDay && !rangeHasBusinessDay(input.startDate, input.endDate)) {
+      throw new LeaveError(
+        LeaveErrorCode.MISSING_BUSINESS_DAY,
+        'La licencia cae íntegra en días no laborables; debe incluir al menos un día hábil (art. 160 LCT)'
+      );
+    }
+
+    const employee = await googleSheetsService.getEmployeeByEmail(input.employeeEmail);
+    if (!employee) {
+      throw new LeaveError(LeaveErrorCode.EMPLOYEE_NOT_FOUND, 'Empleado no encontrado');
+    }
+
+    const existingLeaves = await googleSheetsService.getLeaveRequestsByEmployee(
+      input.employeeEmail
+    );
+    const activeLeaves = existingLeaves.filter(
+      (l) => l.status === LeaveStatus.PENDING || l.status === LeaveStatus.APPROVED
+    );
+
+    this.validateAnnualCap(rule, input.startDate, days, activeLeaves);
+
+    const newStart = parseDate(input.startDate);
+    const newEnd = parseDate(input.endDate);
+
+    const leaveOverlap = activeLeaves.some((l) => {
+      const s = parseDate(l.startDate);
+      const e = parseDate(l.endDate);
+      return newStart <= e && newEnd >= s;
+    });
+    if (leaveOverlap) {
+      throw new LeaveError(
+        LeaveErrorCode.OVERLAP,
+        'La licencia se solapa con otra licencia del empleado pendiente o aprobada'
+      );
+    }
+
+    const holidays = await googleSheetsService.getRequestsByEmployee(input.employeeEmail);
+    const holidayOverlap = holidays.some((h: HolidayRequest) => {
+      if (h.status !== RequestStatus.PENDING && h.status !== RequestStatus.APPROVED) {
+        return false;
+      }
+      const s = parseDate(h.startDate);
+      const e = parseDate(h.endDate);
+      return newStart <= e && newEnd >= s;
+    });
+    if (holidayOverlap) {
+      throw new LeaveError(
+        LeaveErrorCode.OVERLAP,
+        'La licencia se solapa con una solicitud de vacaciones pendiente o aprobada del empleado'
+      );
+    }
+
+    // Nace APPROVED directo: RR. HH. ya decidió al cargarla.
+    const now = new Date();
+    const nowStr = formatTimestamp(now);
+    const hrEmailNormalized = normalizeEmail(hrEmail);
+
+    const leave: LeaveRequest = {
+      id: generateLeaveId(),
+      createdAt: nowStr,
+      employeeEmail: employee.email,
+      employeeName: `${employee.firstName} ${employee.lastName}`.trim(),
+      leaveType: rule.code,
+      startDate: input.startDate,
+      endDate: input.endDate,
+      days,
+      unit: rule.unit,
+      reason: input.reason,
+      status: LeaveStatus.APPROVED,
+      hrApproverEmail: hrEmailNormalized,
+      decidedAt: nowStr,
+      source: 'web',
+      createdBy: hrEmailNormalized,
+    };
+
+    const created = await googleSheetsService.createLeaveRequest(leave);
+
+    logger.info(
+      {
+        leaveId: created.id,
+        employee: input.employeeEmail,
+        type: rule.code,
+        days,
+        createdBy: hrEmailNormalized,
+      },
+      'Licencia creada por RR. HH. en nombre de empleado'
     );
 
     return created;

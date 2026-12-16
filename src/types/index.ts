@@ -212,6 +212,12 @@ export interface LeaveRequest {
   cancelledAt?: string;
   cancelledBy?: string;
   source: 'web' | 'slack' | 'api';
+  /**
+   * Email de quien creó el registro. Si lo pidió el propio empleado, coincide
+   * con `employeeEmail`. Si lo cargó RR. HH. en nombre de otro, es el email
+   * del RR. HH. Permite distinguir en la UI con el chip "Cargada por RR. HH.".
+   */
+  createdBy: string;
 }
 
 export interface CreateLeaveRequestInput {
@@ -221,6 +227,20 @@ export interface CreateLeaveRequestInput {
   reason?: string;
   certificateUrl?: string;
   source?: 'web' | 'slack' | 'api';
+}
+
+/**
+ * Input de RR. HH. cargando licencia en nombre de otro empleado.
+ * Nace APPROVED directo; bypassa la restricción de "no en el pasado".
+ */
+export interface CreateLeaveByAdminInput {
+  employeeEmail: string;
+  leaveType: LeaveType;
+  startDate: string; // DD/MM/YYYY
+  endDate: string; // DD/MM/YYYY
+  reason?: string;
+  /** Si true, se manda DM al empleado avisando. Default true. */
+  notify?: boolean;
 }
 
 /**

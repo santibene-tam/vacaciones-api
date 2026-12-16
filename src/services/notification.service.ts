@@ -679,6 +679,29 @@ export default {
   },
 
   /**
+   * Notifica al empleado que RR. HH. cargó una licencia en su nombre.
+   * Un solo DM: ya nace APPROVED, no tiene sentido mandar dos ("creación" + "aprobación").
+   */
+  async notifyLeaveCreatedByAdmin(leave: LeaveRequest, createdBy: string) {
+    const rule = getLeaveRule(leave.leaveType);
+    const typeName = rule?.name || leave.leaveType;
+    const url = `${config.frontendUrl}/dashboard`;
+
+    const text = `✅ RR. HH. (*${createdBy}*) te registró una *${typeName}* del *${leave.startDate}* al *${leave.endDate}* (${leave.days} ${leave.unit}). Si tenés dudas o algo está mal, respondele directamente. Ver: ${url}`;
+
+    try {
+      const r = await dmUserByEmail(leave.employeeEmail, text);
+      if (!r?.ok) {
+        return postToWebhook({ text });
+      }
+      return { ok: true };
+    } catch (err) {
+      logger.warn({ err, leaveId: leave.id }, 'Error sending leave-created-by-admin DM');
+      return postToWebhook({ text });
+    }
+  },
+
+  /**
    * Notifica al empleado el resultado (APPROVED o REJECTED).
    */
   async notifyLeaveDecided(leave: LeaveRequest, decidedBy: string) {

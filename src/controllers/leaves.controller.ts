@@ -5,6 +5,7 @@ import notificationService from '../services/notification.service';
 import logger from '../utils/logger';
 import {
   CreateLeaveRequestInput,
+  CreateLeaveByAdminInput,
   LeaveError,
   LeaveErrorCode,
   LeaveStatus,
@@ -348,6 +349,78 @@ export async function setCertificate(req: AuthenticatedRequest, res: Response): 
     res.status(200).json(updated);
   } catch (error) {
     handleLeaveError(error, res, { user: userEmail, leaveId: id, action: 'set-certificate' });
+  }
+}
+
+/**
+ * POST /api/leaves/admin
+ * RR. HH. carga una licencia en nombre de otro empleado. Nace APPROVED directo.
+ * Bypassa la restricción de fechas pasadas pero mantiene las validaciones
+ * estructurales (tipo, rango válido, días coinciden con la regla, tope anual,
+ * art. 160, sin solapamientos).
+ *
+ * JWT: actor = email del token. API key: actor = body.hrApproverEmail (obligatorio).
+ */
+export async function createLeaveByAdmin(
+  req: AuthenticatedRequest,
+  res: Response
+): Promise<void> {
+  const userEmail = req.user?.email;
+  if (!userEmail) {
+    res.status(401).json({ error: 'User not authenticated' });
+    return;
+  }
+
+  const hrEmail = resolveHRActor(req);
+  if (!hrEmail) {
+    res.status(400).json({
+      error: 'Falta hrApproverEmail en el body',
+      code: LeaveErrorCode.MISSING_HR_EMAIL,
+    });
+    return;
+  }
+
+  const input: CreateLeaveByAdminInput = {
+    employeeEmail:
+      typeof req.body?.employeeEmail === 'string' ? req.body.employeeEmail.trim() : '',
+    leaveType: req.body?.leaveType,
+    startDate: req.body?.startDate,
+    endDate: req.body?.endDate,
+    reason: typeof req.body?.reason === 'string' ? req.body.reason.trim() || undefined : undefined,
+    notify: req.body?.notify !== false,
+  };
+
+  if (!input.employeeEmail) {
+    res.status(400).json({
+      error: 'employeeEmail es obligatorio',
+      code: LeaveErrorCode.INVALID_DATE_RANGE,
+    });
+    return;
+  }
+
+  try {
+    const created = await leavesService.createLeaveByAdmin(input, hrEmail);
+
+    // Notificación fire-and-forget. El flag notify (default true) controla si
+    // se manda el DM al empleado. RR. HH. siempre recibe su log vía logger.
+    if (input.notify) {
+      notificationService
+        .notifyLeaveCreatedByAdmin(created, hrEmail)
+        .catch((err) =>
+          logger.error(
+            { err, leaveId: created.id },
+            'Failed to send leave-created-by-admin DM'
+          )
+        );
+    }
+
+    res.status(201).json(created);
+  } catch (error) {
+    handleLeaveError(error, res, {
+      user: userEmail,
+      target: input.employeeEmail,
+      action: 'create-by-admin',
+    });
   }
 }
 

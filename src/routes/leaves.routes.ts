@@ -3,6 +3,7 @@ import { authenticateToken } from '../middleware/auth';
 import {
   listLeaveTypes,
   createLeave,
+  createLeaveByAdmin,
   getMyLeaves,
   getAllLeaves,
   getPendingLeaves,
@@ -23,6 +24,7 @@ router.get('/types', listLeaveTypes);
 
 // CRUD / consultas
 router.post('/', createLeave);
+router.post('/admin', createLeaveByAdmin);
 router.get('/me', getMyLeaves);
 router.get('/pending', getPendingLeaves);
 router.get('/all', getAllLeaves);

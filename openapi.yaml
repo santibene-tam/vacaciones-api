@@ -577,6 +577,53 @@ paths:
         '409':
           $ref: '#/components/responses/LeaveConflict'
 
+  /api/leaves/admin:
+    post:
+      tags: [Leaves]
+      operationId: createLeaveByAdmin
+      summary: RR. HH. carga una licencia en nombre de otro empleado
+      description: |
+        Solo RR. HH. (emails en `HR_APPROVER_EMAILS`) o API key con
+        `hrApproverEmail` explícito. Nace APPROVED directo — RR. HH. ya tomó
+        la decisión al cargarla.
+
+        **Diferencias con `POST /api/leaves`**:
+        - Acepta fechas pasadas (`startDate` puede ser anterior a hoy).
+        - Status final = `APPROVED` desde el nacimiento.
+        - `createdBy` = email del RR. HH. que la cargó (distinto de `employeeEmail`).
+        - Si `notify=true` (default), el empleado recibe un DM avisando.
+
+        Mantiene las validaciones estructurales: tipo, formato de fechas,
+        rango, días coinciden con la regla, tope anual, art. 160,
+        sin solapamientos con otras licencias o vacaciones del empleado.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateLeaveByAdminInput'
+      responses:
+        '201':
+          description: Licencia creada en estado APPROVED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LeaveRequest'
+        '400':
+          $ref: '#/components/responses/LeaveBadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: El actor no es RR. HH.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LeaveError'
+        '404':
+          $ref: '#/components/responses/LeaveNotFound'
+        '409':
+          $ref: '#/components/responses/LeaveConflict'
+
   /api/leaves/me:
     get:
       tags: [Leaves]
@@ -1440,6 +1487,7 @@ components:
         - unit
         - status
         - source
+        - createdBy
       properties:
         id:
           type: string
@@ -1491,6 +1539,13 @@ components:
         source:
           type: string
           enum: [web, slack, api]
+        createdBy:
+          type: string
+          format: email
+          description: |
+            Email de quien creó el registro. Coincide con `employeeEmail`
+            cuando el dueño pidió su propia licencia. Difiere cuando la cargó
+            RR. HH. en nombre del empleado (ver `POST /api/leaves/admin`).
 
     CreateLeaveRequestInput:
       type: object
@@ -1527,6 +1582,45 @@ components:
           description: |
             **Solo API key.** Email del empleado para crear la solicitud en su
             nombre. Ignorado con autenticación JWT.
+
+    CreateLeaveByAdminInput:
+      type: object
+      required: [employeeEmail, leaveType, startDate, endDate]
+      description: |
+        Body de `POST /api/leaves/admin` — RR. HH. carga una licencia en
+        nombre de otro empleado. Nace APPROVED directo.
+      properties:
+        employeeEmail:
+          type: string
+          format: email
+          description: Email del empleado destinatario (debe existir en el sheet Empleados).
+        leaveType:
+          $ref: '#/components/schemas/LeaveType'
+        startDate:
+          type: string
+          pattern: '^\d{2}/\d{2}/\d{4}$'
+          example: '15/12/2026'
+          description: |
+            A diferencia de `POST /api/leaves`, acepta fechas pasadas
+            (RR. HH. puede registrar algo retroactivo).
+        endDate:
+          type: string
+          pattern: '^\d{2}/\d{2}/\d{4}$'
+          example: '16/12/2026'
+        reason:
+          type: string
+        notify:
+          type: boolean
+          default: true
+          description: |
+            Si `true`, se le manda DM al empleado avisando del registro.
+            Si `false`, el registro queda hecho pero sin notificación.
+        hrApproverEmail:
+          type: string
+          format: email
+          description: |
+            **Solo API key.** Email del RR. HH. en cuyo nombre se crea.
+            Ignorado con autenticación JWT.
 
     LeaveErrorCode:
       type: string
