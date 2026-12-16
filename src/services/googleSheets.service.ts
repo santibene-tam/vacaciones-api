@@ -496,13 +496,28 @@ class GoogleSheetsService {
   // ==================== LEAVES METHODS ====================
 
   /**
-   * Parsea una fila de la pestaña Solicitudes_Licencias (columnas A–S).
-   * Columna S (createdBy): fallback al employeeEmail en registros viejos sin
-   * esa columna, para que las licencias previas al feature sigan mostrándose
-   * como "pedida por el empleado".
+   * Parsea una fila de la pestaña Solicitudes_Licencias (columnas A–V).
+   *
+   * - Columna S (createdBy): fallback al employeeEmail en registros viejos sin
+   *   esa columna, para que las licencias previas al feature sigan mostrándose
+   *   como "pedida por el empleado".
+   * - Columnas T/U/V (startTime/endTime/hours): solo para ausencias por horas
+   *   (unit === 'horas'). En registros por día quedan vacíos; aquí se omiten
+   *   del objeto para no poblar campos opcionales con strings vacíos.
    */
   private parseLeaveRow(row: string[]): LeaveRequest {
     const employeeEmail = row[2] || '';
+    const unit = (row[8] || 'corridos') as LeaveUnit;
+    const startTimeCell = row[19] || '';
+    const endTimeCell = row[20] || '';
+    const hoursCell = row[21];
+
+    const isHours = unit === 'horas';
+    const hoursValue =
+      hoursCell !== undefined && hoursCell !== ''
+        ? parseFloat(hoursCell)
+        : undefined;
+
     return {
       id: row[0] || '',
       createdAt: row[1] || '',
@@ -512,7 +527,7 @@ class GoogleSheetsService {
       startDate: row[5] || '',
       endDate: row[6] || '',
       days: parseFloat(row[7]) || 0,
-      unit: ((row[8] || 'corridos') as LeaveUnit),
+      unit,
       reason: row[9] || undefined,
       certificateUrl: row[10] || undefined,
       status: (row[11] || 'PENDING') as LeaveStatus,
@@ -523,11 +538,16 @@ class GoogleSheetsService {
       cancelledBy: row[16] || undefined,
       source: ((row[17] || 'api') as LeaveRequest['source']),
       createdBy: row[18] || employeeEmail,
+      ...(isHours && {
+        startTime: startTimeCell || undefined,
+        endTime: endTimeCell || undefined,
+        hours: !isNaN(hoursValue ?? NaN) ? hoursValue : undefined,
+      }),
     };
   }
 
   /**
-   * Serializa un LeaveRequest a fila de la hoja.
+   * Serializa un LeaveRequest a fila de la hoja (A–V).
    */
   private leaveToRow(leave: LeaveRequest): (string | number)[] {
     return [
@@ -550,12 +570,15 @@ class GoogleSheetsService {
       leave.cancelledBy || '',
       leave.source,
       leave.createdBy || leave.employeeEmail,
+      leave.startTime || '',
+      leave.endTime || '',
+      leave.hours !== undefined ? leave.hours : '',
     ];
   }
 
   async getAllLeaveRequests(): Promise<LeaveRequest[]> {
     try {
-      const range = `${config.googleLeavesTabName}!A2:S`;
+      const range = `${config.googleLeavesTabName}!A2:V`;
       const response = await this.sheets.spreadsheets.values.get({
         spreadsheetId: config.googleSheetsId,
         range,
@@ -600,7 +623,7 @@ class GoogleSheetsService {
 
   async createLeaveRequest(leave: LeaveRequest): Promise<LeaveRequest> {
     try {
-      const range = `${config.googleLeavesTabName}!A:S`;
+      const range = `${config.googleLeavesTabName}!A:V`;
       const row = this.leaveToRow(leave);
       await this.sheets.spreadsheets.values.append({
         spreadsheetId: config.googleSheetsId,
@@ -624,7 +647,7 @@ class GoogleSheetsService {
         throw new Error(`Leave request ${id} not found`);
       }
       const rowNumber = rowIndex + 2;
-      const range = `${config.googleLeavesTabName}!A${rowNumber}:S${rowNumber}`;
+      const range = `${config.googleLeavesTabName}!A${rowNumber}:V${rowNumber}`;
       const row = this.leaveToRow(updated);
       await this.sheets.spreadsheets.values.update({
         spreadsheetId: config.googleSheetsId,

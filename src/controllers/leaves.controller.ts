@@ -78,6 +78,8 @@ export async function createLeave(req: AuthenticatedRequest, res: Response): Pro
     reason: req.body.reason,
     certificateUrl: req.body.certificateUrl,
     source: req.body.source || (req.user?.isApiKey ? 'api' : 'web'),
+    startTime: req.body.startTime,
+    endTime: req.body.endTime,
   };
 
   try {
@@ -388,6 +390,8 @@ export async function createLeaveByAdmin(
     endDate: req.body?.endDate,
     reason: typeof req.body?.reason === 'string' ? req.body.reason.trim() || undefined : undefined,
     notify: req.body?.notify !== false,
+    startTime: req.body?.startTime,
+    endTime: req.body?.endTime,
   };
 
   if (!input.employeeEmail) {

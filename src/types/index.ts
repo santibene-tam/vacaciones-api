@@ -166,7 +166,7 @@ export enum LeaveType {
   MATERNIDAD = 'MATERNIDAD',
 }
 
-export type LeaveUnit = 'corridos' | 'habiles';
+export type LeaveUnit = 'corridos' | 'habiles' | 'horas';
 
 /**
  * Regla de un tipo de licencia. Fuente única hardcoded en config/leaveRules.ts
@@ -184,6 +184,18 @@ export interface LeaveRule {
   /** Art. 160 LCT: el rango tiene que incluir al menos 1 día hábil. */
   mustIncludeBusinessDay: boolean;
   legalBasis: string;
+  /**
+   * Opt-in a la modalidad "por horas". Cuando enabled=true, el empleado puede
+   * elegir el tab "Por horas" en el modal: un solo día + startTime/endTime.
+   * backfillDays indica hasta cuántos días hacia atrás puede cargar una
+   * ausencia por horas (ej: ENFERMEDAD = 7 para cubrir "me fui el viernes,
+   * cargo el lunes"). RR. HH. puede cargar retroactivo sin límite via
+   * POST /api/leaves/admin (no pasa por este chequeo).
+   */
+  acceptsHours?: {
+    enabled: boolean;
+    backfillDays: number;
+  };
 }
 
 export enum LeaveStatus {
@@ -218,6 +230,15 @@ export interface LeaveRequest {
    * del RR. HH. Permite distinguir en la UI con el chip "Cargada por RR. HH.".
    */
   createdBy: string;
+  /**
+   * Para ausencias "por horas" (unit === 'horas'): hora de inicio y fin,
+   * formato "HH:MM" 24h, y la duración ya calculada en horas (decimal, ej: 2.5).
+   * Siempre con startDate === endDate (una sola fecha).
+   * `days` se mantiene en 0 o 1 en estos pedidos — la métrica real es `hours`.
+   */
+  startTime?: string;
+  endTime?: string;
+  hours?: number;
 }
 
 export interface CreateLeaveRequestInput {
@@ -227,6 +248,10 @@ export interface CreateLeaveRequestInput {
   reason?: string;
   certificateUrl?: string;
   source?: 'web' | 'slack' | 'api';
+  /** Hora de inicio para ausencias por horas. Formato "HH:MM" 24h. */
+  startTime?: string;
+  /** Hora de fin. Formato "HH:MM" 24h. Debe ser > startTime. */
+  endTime?: string;
 }
 
 /**
@@ -241,6 +266,10 @@ export interface CreateLeaveByAdminInput {
   reason?: string;
   /** Si true, se manda DM al empleado avisando. Default true. */
   notify?: boolean;
+  /** Hora de inicio para ausencias por horas. */
+  startTime?: string;
+  /** Hora de fin para ausencias por horas. */
+  endTime?: string;
 }
 
 /**

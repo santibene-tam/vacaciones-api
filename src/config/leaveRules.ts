@@ -74,6 +74,9 @@ export const LEAVE_RULES: LeaveRule[] = [
     requiresCertificate: true,
     mustIncludeBusinessDay: false,
     legalBasis: 'política interna',
+    // Habilita la modalidad "por horas" con 7 días de backfill (típico:
+    // "me fui el viernes al dentista, cargo el lunes").
+    acceptsHours: { enabled: true, backfillDays: 7 },
   },
   {
     code: LeaveType.MATERNIDAD,

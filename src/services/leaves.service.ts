@@ -31,6 +31,61 @@ const generateLeaveId = (): string =>
   `LEAVE-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
 
 /**
+ * Formato HH:MM 24h, 00:00–23:59. Permite minutos sueltos (no exige múltiplo
+ * de 15); el frontend es quien ofrece la granularidad.
+ */
+function isValidTimeFormat(value: string | undefined | null): value is string {
+  if (!value || typeof value !== 'string') return false;
+  return /^([01]\d|2[0-3]):[0-5]\d$/.test(value);
+}
+
+function parseTimeToMinutes(hhmm: string): number {
+  const [h, m] = hhmm.split(':').map(Number);
+  return h * 60 + m;
+}
+
+/**
+ * Horas entre dos HH:MM (end > start garantizado por el llamador).
+ * Devuelve decimal con hasta 2 lugares (ej: 2.5, 1.75).
+ */
+function hoursBetween(startHHMM: string, endHHMM: string): number {
+  const mins = parseTimeToMinutes(endHHMM) - parseTimeToMinutes(startHHMM);
+  return Math.round((mins / 60) * 100) / 100;
+}
+
+/**
+ * Dos rangos horarios [aStart, aEnd) [bStart, bEnd) en minutos se solapan
+ * si aStart < bEnd y bStart < aEnd.
+ */
+function timeRangesOverlap(
+  aStart: string,
+  aEnd: string,
+  bStart: string,
+  bEnd: string
+): boolean {
+  const as = parseTimeToMinutes(aStart);
+  const ae = parseTimeToMinutes(aEnd);
+  const bs = parseTimeToMinutes(bStart);
+  const be = parseTimeToMinutes(bEnd);
+  return as < be && bs < ae;
+}
+
+/**
+ * ¿La fecha DD/MM/YYYY cae dentro del backfill permitido (hoy - N días)?
+ * Usa la fecha local del servidor; aceptable para una API que vive en BA.
+ */
+function isWithinBackfill(startDateStr: string, backfillDays: number): boolean {
+  const start = parseDate(startDateStr);
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  const diffMs = today.getTime() - start.getTime();
+  const diffDays = Math.floor(diffMs / (1000 * 60 * 60 * 24));
+  // startDate puede ser hoy (diff=0), futura (diff<0), o hasta backfillDays
+  // hacia atrás (diff<=backfillDays).
+  return diffDays <= backfillDays;
+}
+
+/**
  * Cuenta días corridos entre dos fechas DD/MM/YYYY, inclusive.
  */
 function countCalendarDays(startDateStr: string, endDateStr: string): number {
@@ -136,37 +191,90 @@ class LeavesService {
       );
     }
 
-    // 3) startDate no puede ser en el pasado. Licencias como fallecimiento,
-    //    enfermedad, nacimiento o mudanza tipicamente se piden el mismo dia
-    //    del evento, asi que permitimos "hoy o despues" (a diferencia de
-    //    vacaciones, que exigen una fecha futura).
-    if (!isDateTodayOrAfterInBuenosAires(input.startDate)) {
-      throw new LeaveError(
-        LeaveErrorCode.INVALID_DATE_RANGE,
-        'La licencia no puede ser en el pasado'
-      );
+    // 3) ¿Pedido por horas? Si trae startTime/endTime, aplica la rama horaria.
+    const isHoursRequest =
+      input.startTime !== undefined || input.endTime !== undefined;
+
+    if (isHoursRequest) {
+      if (!rule.acceptsHours?.enabled) {
+        throw new LeaveError(
+          LeaveErrorCode.INVALID_TYPE,
+          `${rule.name} no acepta pedidos por horas`
+        );
+      }
+      if (!isValidTimeFormat(input.startTime) || !isValidTimeFormat(input.endTime)) {
+        throw new LeaveError(
+          LeaveErrorCode.INVALID_DATE_RANGE,
+          'startTime y endTime en formato HH:MM 24h'
+        );
+      }
+      if (input.startDate !== input.endDate) {
+        throw new LeaveError(
+          LeaveErrorCode.INVALID_DATE_RANGE,
+          'Una licencia por horas debe ser de un solo día (startDate === endDate)'
+        );
+      }
+      if (parseTimeToMinutes(input.startTime) >= parseTimeToMinutes(input.endTime)) {
+        throw new LeaveError(
+          LeaveErrorCode.INVALID_DATE_RANGE,
+          'endTime debe ser posterior a startTime'
+        );
+      }
+
+      // Backfill: hoy o hasta N días atrás (la decisión 1.3 del spec).
+      const backfill = rule.acceptsHours.backfillDays;
+      if (!isWithinBackfill(input.startDate, backfill)) {
+        throw new LeaveError(
+          LeaveErrorCode.INVALID_DATE_RANGE,
+          `La licencia por horas no puede ser de hace más de ${backfill} días`
+        );
+      }
+    } else {
+      // Rama clásica: fecha hoy o futuro.
+      if (!isDateTodayOrAfterInBuenosAires(input.startDate)) {
+        throw new LeaveError(
+          LeaveErrorCode.INVALID_DATE_RANGE,
+          'La licencia no puede ser en el pasado'
+        );
+      }
     }
 
-    // 4) Días según unidad de la regla
-    const days =
-      rule.unit === 'habiles'
-        ? calculateBusinessDays(input.startDate, input.endDate)
-        : countCalendarDays(input.startDate, input.endDate);
+    // 4) Métricas: días para pedidos por día, horas para pedidos por hora.
+    let days: number;
+    let hours: number | undefined;
 
-    const expected = expectedDays(rule, days);
-    if (!expected.ok) {
-      throw new LeaveError(
-        LeaveErrorCode.INVALID_DAYS,
-        `Esta licencia requiere ${expected.expected}. Enviaste ${days} ${rule.unit}.`
-      );
+    if (isHoursRequest) {
+      // En pedidos por horas, days se mantiene en 0 — la métrica real es hours.
+      // Esto evita falsos positivos en topes anuales por días (cuentan solo
+      // pedidos cuyos days > 0).
+      days = 0;
+      hours = hoursBetween(input.startTime as string, input.endTime as string);
+    } else {
+      days =
+        rule.unit === 'habiles'
+          ? calculateBusinessDays(input.startDate, input.endDate)
+          : countCalendarDays(input.startDate, input.endDate);
+
+      const expected = expectedDays(rule, days);
+      if (!expected.ok) {
+        throw new LeaveError(
+          LeaveErrorCode.INVALID_DAYS,
+          `Esta licencia requiere ${expected.expected}. Enviaste ${days} ${rule.unit}.`
+        );
+      }
     }
 
     // 5) [Removido] Certificado: RR. HH. lo carga manualmente después vía
     //    PUT /api/leaves/:id/certificate. El campo rule.requiresCertificate
     //    sigue siendo metadata que el frontend consume para mostrar el hint.
 
-    // 6) Art. 160: debe incluir al menos un día hábil
-    if (rule.mustIncludeBusinessDay && !rangeHasBusinessDay(input.startDate, input.endDate)) {
+    // 6) Art. 160: debe incluir al menos un día hábil (no aplica a pedidos
+    // por horas: son por definición un día puntual).
+    if (
+      !isHoursRequest &&
+      rule.mustIncludeBusinessDay &&
+      !rangeHasBusinessDay(input.startDate, input.endDate)
+    ) {
       throw new LeaveError(
         LeaveErrorCode.MISSING_BUSINESS_DAY,
         'La licencia cae íntegra en días no laborables; debe incluir al menos un día hábil (art. 160 LCT)'
@@ -179,31 +287,59 @@ class LeavesService {
       throw new LeaveError(LeaveErrorCode.EMPLOYEE_NOT_FOUND, 'Empleado no encontrado');
     }
 
-    // 8) Topes anuales y solapamientos — calculados sobre el año de startDate
+    // 8) Topes anuales y solapamientos.
+    //    Para pedidos por horas, el tope anual se calcula sobre días
+    //    completos — no cuenta. (Los tipos con acceptsHours hoy son solo
+    //    ENFERMEDAD, que no tiene annualCap.)
     const existingLeaves = await googleSheetsService.getLeaveRequestsByEmployee(employeeEmail);
     const activeLeaves = existingLeaves.filter(
       (l) => l.status === LeaveStatus.PENDING || l.status === LeaveStatus.APPROVED
     );
 
-    this.validateAnnualCap(rule, input.startDate, days, activeLeaves);
+    if (!isHoursRequest) {
+      this.validateAnnualCap(rule, input.startDate, days, activeLeaves);
+    }
 
     const newStart = parseDate(input.startDate);
     const newEnd = parseDate(input.endDate);
 
-    // Solapamientos con otras licencias activas
+    // Solapamientos con otras licencias activas.
+    // Para "por horas", dos pedidos en el mismo día conviven si los rangos
+    // horarios no se pisan. Si la otra es día completo, siempre bloquea.
     const leaveOverlap = activeLeaves.some((l) => {
       const s = parseDate(l.startDate);
       const e = parseDate(l.endDate);
-      return newStart <= e && newEnd >= s;
+      const dayOverlap = newStart <= e && newEnd >= s;
+      if (!dayOverlap) return false;
+
+      // Mismo día + ambas por horas → comparar rangos horarios.
+      const bothHours =
+        isHoursRequest &&
+        l.unit === 'horas' &&
+        l.startTime &&
+        l.endTime &&
+        input.startDate === l.startDate;
+      if (bothHours) {
+        return timeRangesOverlap(
+          input.startTime as string,
+          input.endTime as string,
+          l.startTime as string,
+          l.endTime as string
+        );
+      }
+      return true;
     });
     if (leaveOverlap) {
       throw new LeaveError(
         LeaveErrorCode.OVERLAP,
-        'La licencia se solapa con otra licencia tuya pendiente o aprobada'
+        isHoursRequest
+          ? 'El rango horario se solapa con otra licencia tuya ese día'
+          : 'La licencia se solapa con otra licencia tuya pendiente o aprobada'
       );
     }
 
-    // Solapamientos con vacaciones activas
+    // Solapamientos con vacaciones activas. Una vacación cubre día completo;
+    // si cae en el mismo día de una licencia por horas, bloquea igual.
     const holidays = await googleSheetsService.getRequestsByEmployee(employeeEmail);
     const holidayOverlap = holidays.some((h: HolidayRequest) => {
       if (h.status !== RequestStatus.PENDING && h.status !== RequestStatus.APPROVED) {
@@ -231,18 +367,28 @@ class LeavesService {
       startDate: input.startDate,
       endDate: input.endDate,
       days,
-      unit: rule.unit,
+      unit: isHoursRequest ? 'horas' : rule.unit,
       reason: input.reason,
       certificateUrl: input.certificateUrl,
       status: LeaveStatus.PENDING,
       source: input.source || 'api',
       createdBy: employee.email,
+      ...(isHoursRequest && {
+        startTime: input.startTime,
+        endTime: input.endTime,
+        hours,
+      }),
     };
 
     const created = await googleSheetsService.createLeaveRequest(leave);
 
     logger.info(
-      { leaveId: created.id, employee: employeeEmail, type: rule.code, days },
+      {
+        leaveId: created.id,
+        employee: employeeEmail,
+        type: rule.code,
+        ...(isHoursRequest ? { hours } : { days }),
+      },
       'Licencia creada'
     );
 
@@ -296,21 +442,64 @@ class LeavesService {
       );
     }
 
-    // Días según la unidad de la regla.
-    const days =
-      rule.unit === 'habiles'
-        ? calculateBusinessDays(input.startDate, input.endDate)
-        : countCalendarDays(input.startDate, input.endDate);
+    // ¿Es un pedido por horas? Admin también puede cargarlos, sin backfill cap.
+    const isHoursRequest =
+      input.startTime !== undefined || input.endTime !== undefined;
 
-    const expected = expectedDays(rule, days);
-    if (!expected.ok) {
-      throw new LeaveError(
-        LeaveErrorCode.INVALID_DAYS,
-        `Esta licencia requiere ${expected.expected}. Enviaste ${days} ${rule.unit}.`
-      );
+    if (isHoursRequest) {
+      if (!rule.acceptsHours?.enabled) {
+        throw new LeaveError(
+          LeaveErrorCode.INVALID_TYPE,
+          `${rule.name} no acepta pedidos por horas`
+        );
+      }
+      if (!isValidTimeFormat(input.startTime) || !isValidTimeFormat(input.endTime)) {
+        throw new LeaveError(
+          LeaveErrorCode.INVALID_DATE_RANGE,
+          'startTime y endTime en formato HH:MM 24h'
+        );
+      }
+      if (input.startDate !== input.endDate) {
+        throw new LeaveError(
+          LeaveErrorCode.INVALID_DATE_RANGE,
+          'Una licencia por horas debe ser de un solo día'
+        );
+      }
+      if (parseTimeToMinutes(input.startTime) >= parseTimeToMinutes(input.endTime)) {
+        throw new LeaveError(
+          LeaveErrorCode.INVALID_DATE_RANGE,
+          'endTime debe ser posterior a startTime'
+        );
+      }
+      // No se aplica backfill: RR. HH. puede registrar cualquier fecha.
     }
 
-    if (rule.mustIncludeBusinessDay && !rangeHasBusinessDay(input.startDate, input.endDate)) {
+    // Métricas: días o horas según modalidad.
+    let days: number;
+    let hours: number | undefined;
+    if (isHoursRequest) {
+      days = 0;
+      hours = hoursBetween(input.startTime as string, input.endTime as string);
+    } else {
+      days =
+        rule.unit === 'habiles'
+          ? calculateBusinessDays(input.startDate, input.endDate)
+          : countCalendarDays(input.startDate, input.endDate);
+
+      const expected = expectedDays(rule, days);
+      if (!expected.ok) {
+        throw new LeaveError(
+          LeaveErrorCode.INVALID_DAYS,
+          `Esta licencia requiere ${expected.expected}. Enviaste ${days} ${rule.unit}.`
+        );
+      }
+    }
+
+    if (
+      !isHoursRequest &&
+      rule.mustIncludeBusinessDay &&
+      !rangeHasBusinessDay(input.startDate, input.endDate)
+    ) {
       throw new LeaveError(
         LeaveErrorCode.MISSING_BUSINESS_DAY,
         'La licencia cae íntegra en días no laborables; debe incluir al menos un día hábil (art. 160 LCT)'
@@ -329,7 +518,9 @@ class LeavesService {
       (l) => l.status === LeaveStatus.PENDING || l.status === LeaveStatus.APPROVED
     );
 
-    this.validateAnnualCap(rule, input.startDate, days, activeLeaves);
+    if (!isHoursRequest) {
+      this.validateAnnualCap(rule, input.startDate, days, activeLeaves);
+    }
 
     const newStart = parseDate(input.startDate);
     const newEnd = parseDate(input.endDate);
@@ -337,12 +528,31 @@ class LeavesService {
     const leaveOverlap = activeLeaves.some((l) => {
       const s = parseDate(l.startDate);
       const e = parseDate(l.endDate);
-      return newStart <= e && newEnd >= s;
+      const dayOverlap = newStart <= e && newEnd >= s;
+      if (!dayOverlap) return false;
+
+      const bothHours =
+        isHoursRequest &&
+        l.unit === 'horas' &&
+        l.startTime &&
+        l.endTime &&
+        input.startDate === l.startDate;
+      if (bothHours) {
+        return timeRangesOverlap(
+          input.startTime as string,
+          input.endTime as string,
+          l.startTime as string,
+          l.endTime as string
+        );
+      }
+      return true;
     });
     if (leaveOverlap) {
       throw new LeaveError(
         LeaveErrorCode.OVERLAP,
-        'La licencia se solapa con otra licencia del empleado pendiente o aprobada'
+        isHoursRequest
+          ? 'El rango horario se solapa con otra licencia del empleado ese día'
+          : 'La licencia se solapa con otra licencia del empleado pendiente o aprobada'
       );
     }
 
@@ -376,13 +586,18 @@ class LeavesService {
       startDate: input.startDate,
       endDate: input.endDate,
       days,
-      unit: rule.unit,
+      unit: isHoursRequest ? 'horas' : rule.unit,
       reason: input.reason,
       status: LeaveStatus.APPROVED,
       hrApproverEmail: hrEmailNormalized,
       decidedAt: nowStr,
       source: 'web',
       createdBy: hrEmailNormalized,
+      ...(isHoursRequest && {
+        startTime: input.startTime,
+        endTime: input.endTime,
+        hours,
+      }),
     };
 
     const created = await googleSheetsService.createLeaveRequest(leave);
@@ -392,8 +607,8 @@ class LeavesService {
         leaveId: created.id,
         employee: input.employeeEmail,
         type: rule.code,
-        days,
         createdBy: hrEmailNormalized,
+        ...(isHoursRequest ? { hours } : { days }),
       },
       'Licencia creada por RR. HH. en nombre de empleado'
     );

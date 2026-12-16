@@ -1454,7 +1454,7 @@ components:
               enum: [variable]
         unit:
           type: string
-          enum: [corridos, habiles]
+          enum: [corridos, habiles, horas]
         annualCap:
           type: object
           properties:
@@ -1472,6 +1472,22 @@ components:
         legalBasis:
           type: string
           example: art. 158 LCT
+        acceptsHours:
+          type: object
+          description: |
+            Opt-in a la modalidad "por horas". Si `enabled=true`, el frontend
+            muestra el tab "Por horas" en el modal: un solo día + startTime/endTime.
+            `backfillDays` indica hasta cuántos días hacia atrás puede cargar
+            el empleado. RR. HH. puede cargar retroactivo sin límite via
+            `POST /api/leaves/admin`.
+          required: [enabled, backfillDays]
+          properties:
+            enabled:
+              type: boolean
+            backfillDays:
+              type: integer
+              minimum: 0
+              example: 7
 
     LeaveRequest:
       type: object
@@ -1512,9 +1528,12 @@ components:
           example: '16/12/2026'
         days:
           type: number
+          description: |
+            Días de la licencia según `unit`. Para pedidos por horas,
+            queda en `0` — la métrica real es `hours`.
         unit:
           type: string
-          enum: [corridos, habiles]
+          enum: [corridos, habiles, horas]
         reason:
           type: string
         certificateUrl:
@@ -1546,6 +1565,26 @@ components:
             Email de quien creó el registro. Coincide con `employeeEmail`
             cuando el dueño pidió su propia licencia. Difiere cuando la cargó
             RR. HH. en nombre del empleado (ver `POST /api/leaves/admin`).
+        startTime:
+          type: string
+          pattern: '^([01]\d|2[0-3]):[0-5]\d$'
+          example: '14:00'
+          description: |
+            Hora de inicio, solo en ausencias por horas (`unit === 'horas'`).
+            Formato `HH:MM` 24h. Siempre con `startDate === endDate`.
+        endTime:
+          type: string
+          pattern: '^([01]\d|2[0-3]):[0-5]\d$'
+          example: '16:00'
+          description: |
+            Hora de fin, solo en ausencias por horas. Debe ser mayor que
+            `startTime`.
+        hours:
+          type: number
+          example: 2
+          description: |
+            Duración en horas (decimal con hasta 2 lugares), calculada por la
+            API para pedidos por horas. Ausente en pedidos por día.
 
     CreateLeaveRequestInput:
       type: object
@@ -1582,6 +1621,19 @@ components:
           description: |
             **Solo API key.** Email del empleado para crear la solicitud en su
             nombre. Ignorado con autenticación JWT.
+        startTime:
+          type: string
+          pattern: '^([01]\d|2[0-3]):[0-5]\d$'
+          example: '14:00'
+          description: |
+            Solo para pedidos por horas (tipos con `acceptsHours.enabled`,
+            hoy ENFERMEDAD). Formato `HH:MM` 24h. Requiere también `endTime`,
+            `startDate === endDate`, y `startDate` dentro del backfill de la
+            regla.
+        endTime:
+          type: string
+          pattern: '^([01]\d|2[0-3]):[0-5]\d$'
+          example: '16:00'
 
     CreateLeaveByAdminInput:
       type: object
@@ -1621,6 +1673,17 @@ components:
           description: |
             **Solo API key.** Email del RR. HH. en cuyo nombre se crea.
             Ignorado con autenticación JWT.
+        startTime:
+          type: string
+          pattern: '^([01]\d|2[0-3]):[0-5]\d$'
+          example: '14:00'
+          description: |
+            Solo para pedidos por horas. RR. HH. puede cargar retroactivo
+            sin el límite de backfill del empleado.
+        endTime:
+          type: string
+          pattern: '^([01]\d|2[0-3]):[0-5]\d$'
+          example: '16:00'
 
     LeaveErrorCode:
       type: string
