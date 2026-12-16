@@ -138,11 +138,23 @@ export async function getAllLeaves(req: AuthenticatedRequest, res: Response): Pr
     return;
   }
 
+  // Filtro opcional por empleado (vista por empleado — Func 3). Evita que
+  // el frontend se traiga todo y filtre a mano.
+  const employeeEmailFilter =
+    typeof req.query.employeeEmail === 'string' && req.query.employeeEmail.trim()
+      ? req.query.employeeEmail.trim()
+      : null;
+
   try {
-    const leaves = await leavesService.getAll();
+    const leaves = employeeEmailFilter
+      ? await leavesService.getMy(employeeEmailFilter)
+      : await leavesService.getAll();
     res.json(leaves);
   } catch (error) {
-    logger.error({ error, user: userEmail }, 'Error retrieving all leaves');
+    logger.error(
+      { error, user: userEmail, filter: employeeEmailFilter },
+      'Error retrieving all leaves'
+    );
     res.status(500).json({ error: 'Failed to retrieve leaves' });
   }
 }

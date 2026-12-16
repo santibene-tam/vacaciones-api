@@ -288,15 +288,27 @@ paths:
       operationId: getAllRequests
       summary: Todas las solicitudes
       description: |
-        Devuelve todas las solicitudes del sistema.
+        Devuelve todas las solicitudes del sistema. Si se pasa
+        `?employeeEmail=<email>`, filtra en el backend para devolver solo las
+        de ese empleado — pensado para la vista por empleado (Func 3).
 
         ⚠️ **Nota del código**: el chequeo de rol RRHH está comentado hoy
         (`requests.controller.ts:134`), por lo que en la práctica cualquier
         usuario autenticado puede llamar este endpoint. Reintroducir el guard es
         una tarea pendiente.
+      parameters:
+        - in: query
+          name: employeeEmail
+          required: false
+          schema:
+            type: string
+            format: email
+          description: |
+            Filtra solicitudes por empleado. Case-insensitive via el service.
+            Pensado para la vista por empleado (`/dashboard/empleados/:email`).
       responses:
         '200':
-          description: Lista completa de solicitudes
+          description: Lista de solicitudes (todas o filtradas)
           content:
             application/json:
               schema:
@@ -675,9 +687,23 @@ paths:
       tags: [Leaves]
       operationId: getAllLeaves
       summary: Todas las licencias (solo RR. HH. o API key)
+      description: |
+        Si se pasa `?employeeEmail=<email>`, filtra en el backend para
+        devolver solo las de ese empleado — útil para la vista por empleado
+        (Func 3) y evita traer toda la tabla.
+      parameters:
+        - in: query
+          name: employeeEmail
+          required: false
+          schema:
+            type: string
+            format: email
+          description: |
+            Filtra licencias por empleado. Case-insensitive. Pensado para la
+            vista por empleado (`/dashboard/empleados/:email`).
       responses:
         '200':
-          description: Lista completa
+          description: Lista de licencias (todas o filtradas)
           content:
             application/json:
               schema:

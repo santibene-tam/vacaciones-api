@@ -141,10 +141,23 @@ export async function getAllRequests(req: AuthenticatedRequest, res: Response): 
       return;
     }
 
+    // Filtro opcional por empleado — pensado para la vista por empleado
+    // (Func 3). El backend filtra para evitar que el frontend se traiga toda
+    // la tabla solo para ver uno.
+    const employeeEmailFilter =
+      typeof req.query.employeeEmail === 'string' && req.query.employeeEmail.trim()
+        ? req.query.employeeEmail.trim()
+        : null;
+
     // API keys have full access to all requests
     if (req.user?.isApiKey) {
-      const requests = await requestsService.getAllRequests();
-      logger.info({ apiKey: true, count: requests.length }, 'API key retrieved all requests');
+      const requests = employeeEmailFilter
+        ? await requestsService.getRequestsByEmployee(employeeEmailFilter)
+        : await requestsService.getAllRequests();
+      logger.info(
+        { apiKey: true, count: requests.length, filter: employeeEmailFilter },
+        'API key retrieved requests'
+      );
       res.json(requests);
       return;
     }
@@ -156,9 +169,14 @@ export async function getAllRequests(req: AuthenticatedRequest, res: Response): 
     //   return;
     // }
 
-    const requests = await requestsService.getAllRequests();
+    const requests = employeeEmailFilter
+      ? await requestsService.getRequestsByEmployee(employeeEmailFilter)
+      : await requestsService.getAllRequests();
 
-    logger.info({ rrhh: userEmail, count: requests.length }, 'RRHH retrieved all requests');
+    logger.info(
+      { rrhh: userEmail, count: requests.length, filter: employeeEmailFilter },
+      'RRHH retrieved requests'
+    );
     res.json(requests);
   } catch (error) {
     logger.error({ error, user: req.user?.email }, 'Error retrieving all requests');
