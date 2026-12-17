@@ -99,11 +99,17 @@ class GoogleSheetsService {
    * Check if a user is RRHH (approver3 === 'RRHH' in any row)
    */
   async isRRHH(email: string): Promise<boolean> {
+    // Fuente canónica: env var HR_APPROVER_EMAILS. Es la misma lista que usan
+    // los endpoints de licencias, así que todo el admin surface queda alineado
+    // a una sola config.
+    const normalized = email.trim().toLowerCase();
+    if (config.hrApproverEmails.includes(normalized)) return true;
+
+    // Legacy: algunos deployments marcan RR. HH. en la pestaña Empleados con
+    // approver3 === "RRHH" literal. Lo preservamos para no romper esos sheets.
     const employee = await this.getEmployeeByEmail(email);
     if (!employee) return false;
-
-    // Check if the user's approver3 is RRHH or if they appear as RRHH anywhere
-    return employee.approver3.toUpperCase() === 'RRHH';
+    return employee.approver3?.toUpperCase() === 'RRHH';
   }
 
   // ==================== HOLIDAY REQUESTS METHODS ====================
