@@ -11,6 +11,19 @@ const slackClient = config.slackBotToken ? new WebClient(config.slackBotToken) :
 // Simple in-memory cache for email -> slack user id
 const emailToSlackId = new Map<string, string>();
 
+function formatLeaveAmount(leave: LeaveRequest): string {
+  if (leave.unit === 'horas') {
+    const h = leave.hours ?? 0;
+    const label = h === 1 ? 'hora' : 'horas';
+    if (leave.startTime && leave.endTime) {
+      return `${leave.startTime}–${leave.endTime}, ${h} ${label}`;
+    }
+    return `${h} ${label}`;
+  }
+  const d = leave.days ?? 0;
+  return `${d} ${leave.unit}`;
+}
+
 async function postToWebhook(payload: any) {
   const url = config.slackWebhookUrl;
   if (!url) {
@@ -650,8 +663,8 @@ export default {
     const typeName = rule?.name || leave.leaveType;
     const url = `${config.frontendUrl}/dashboard`;
 
-    const employeeText = `📝 Registramos tu solicitud de *${typeName}* del *${leave.startDate}* al *${leave.endDate}* (${leave.days} ${leave.unit}). Quedó pendiente de aprobación de RR. HH.`;
-    const hrText = `🟡 Nueva licencia de *${leave.employeeName}*: *${typeName}* del *${leave.startDate}* al *${leave.endDate}* (${leave.days} ${leave.unit}). ID: \`${leave.id}\`. Revisar: ${url}`;
+    const employeeText = `📝 Registramos tu solicitud de *${typeName}* del *${leave.startDate}* al *${leave.endDate}* (${formatLeaveAmount(leave)}). Quedó pendiente de aprobación de RR. HH.`;
+    const hrText = `🟡 Nueva licencia de *${leave.employeeName}*: *${typeName}* del *${leave.startDate}* al *${leave.endDate}* (${formatLeaveAmount(leave)}). ID: \`${leave.id}\`. Revisar: ${url}`;
 
     const results: any[] = [];
 
@@ -687,7 +700,7 @@ export default {
     const typeName = rule?.name || leave.leaveType;
     const url = `${config.frontendUrl}/dashboard`;
 
-    const text = `✅ RR. HH. (*${createdBy}*) te registró una *${typeName}* del *${leave.startDate}* al *${leave.endDate}* (${leave.days} ${leave.unit}). Si tenés dudas o algo está mal, respondele directamente. Ver: ${url}`;
+    const text = `✅ RR. HH. (*${createdBy}*) te registró una *${typeName}* del *${leave.startDate}* al *${leave.endDate}* (${formatLeaveAmount(leave)}). Si tenés dudas o algo está mal, respondele directamente. Ver: ${url}`;
 
     try {
       const r = await dmUserByEmail(leave.employeeEmail, text);
