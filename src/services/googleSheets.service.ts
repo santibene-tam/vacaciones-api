@@ -502,7 +502,7 @@ class GoogleSheetsService {
   // ==================== LEAVES METHODS ====================
 
   /**
-   * Parsea una fila de la pestaña Solicitudes_Licencias (columnas A–V).
+   * Parsea una fila de la pestaña Solicitudes_Licencias (columnas A–X).
    *
    * - Columna S (createdBy): fallback al employeeEmail en registros viejos sin
    *   esa columna, para que las licencias previas al feature sigan mostrándose
@@ -510,6 +510,8 @@ class GoogleSheetsService {
    * - Columnas T/U/V (startTime/endTime/hours): solo para ausencias por horas
    *   (unit === 'horas'). En registros por día quedan vacíos; aquí se omiten
    *   del objeto para no poblar campos opcionales con strings vacíos.
+   * - Columnas W/X (editedAt/editedBy): nullable. Se completan solo si el
+   *   registro fue editado alguna vez vía `PUT /api/leaves/:id`.
    */
   private parseLeaveRow(row: string[]): LeaveRequest {
     const employeeEmail = row[2] || '';
@@ -549,11 +551,13 @@ class GoogleSheetsService {
         endTime: endTimeCell || undefined,
         hours: !isNaN(hoursValue ?? NaN) ? hoursValue : undefined,
       }),
+      editedAt: row[22] || undefined,
+      editedBy: row[23] || undefined,
     };
   }
 
   /**
-   * Serializa un LeaveRequest a fila de la hoja (A–V).
+   * Serializa un LeaveRequest a fila de la hoja (A–X).
    */
   private leaveToRow(leave: LeaveRequest): (string | number)[] {
     return [
@@ -579,12 +583,14 @@ class GoogleSheetsService {
       leave.startTime || '',
       leave.endTime || '',
       leave.hours !== undefined ? leave.hours : '',
+      leave.editedAt || '',
+      leave.editedBy || '',
     ];
   }
 
   async getAllLeaveRequests(): Promise<LeaveRequest[]> {
     try {
-      const range = `${config.googleLeavesTabName}!A2:V`;
+      const range = `${config.googleLeavesTabName}!A2:X`;
       const response = await this.sheets.spreadsheets.values.get({
         spreadsheetId: config.googleSheetsId,
         range,
@@ -629,7 +635,7 @@ class GoogleSheetsService {
 
   async createLeaveRequest(leave: LeaveRequest): Promise<LeaveRequest> {
     try {
-      const range = `${config.googleLeavesTabName}!A:V`;
+      const range = `${config.googleLeavesTabName}!A:X`;
       const row = this.leaveToRow(leave);
       await this.sheets.spreadsheets.values.append({
         spreadsheetId: config.googleSheetsId,
@@ -653,7 +659,7 @@ class GoogleSheetsService {
         throw new Error(`Leave request ${id} not found`);
       }
       const rowNumber = rowIndex + 2;
-      const range = `${config.googleLeavesTabName}!A${rowNumber}:V${rowNumber}`;
+      const range = `${config.googleLeavesTabName}!A${rowNumber}:X${rowNumber}`;
       const row = this.leaveToRow(updated);
       await this.sheets.spreadsheets.values.update({
         spreadsheetId: config.googleSheetsId,

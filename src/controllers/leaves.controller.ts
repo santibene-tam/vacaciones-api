@@ -6,6 +6,7 @@ import logger from '../utils/logger';
 import {
   CreateLeaveRequestInput,
   CreateLeaveByAdminInput,
+  UpdateLeaveInput,
   LeaveError,
   LeaveErrorCode,
   LeaveStatus,
@@ -34,6 +35,8 @@ const LEAVE_CODE_TO_HTTP: Record<LeaveErrorCode, number> = {
   [LeaveErrorCode.MISSING_CANCELLED_BY]: 400,
   [LeaveErrorCode.MISSING_HR_EMAIL]: 400,
   [LeaveErrorCode.APPROVED_LEAVE_NEEDS_HR]: 403,
+  [LeaveErrorCode.MISSING_EDITED_BY]: 400,
+  [LeaveErrorCode.NO_FIELDS_TO_UPDATE]: 400,
 };
 
 function handleLeaveError(error: unknown, res: Response, context: object): void {
@@ -329,6 +332,51 @@ export async function cancelLeave(req: AuthenticatedRequest, res: Response): Pro
     res.status(200).json(cancelled);
   } catch (error) {
     handleLeaveError(error, res, { user: userEmail, actor: actorEmail, leaveId: id });
+  }
+}
+
+/**
+ * PUT /api/leaves/:id
+ * Edita una licencia existente (merge + re-validación).
+ * JWT: actor = email del token. API key: actor = body.editedBy (obligatorio).
+ */
+export async function editLeave(req: AuthenticatedRequest, res: Response): Promise<void> {
+  const userEmail = req.user?.email;
+  const { id } = req.params;
+  if (!userEmail) {
+    res.status(401).json({ error: 'User not authenticated' });
+    return;
+  }
+
+  let actorEmail: string;
+  if (req.user?.isApiKey) {
+    const raw = typeof req.body?.editedBy === 'string' ? req.body.editedBy.trim() : '';
+    if (!raw) {
+      res.status(400).json({
+        error: 'Falta editedBy en el body',
+        code: LeaveErrorCode.MISSING_EDITED_BY,
+      });
+      return;
+    }
+    actorEmail = raw;
+  } else {
+    actorEmail = userEmail;
+  }
+
+  const input: UpdateLeaveInput = {
+    leaveType: req.body?.leaveType,
+    startDate: req.body?.startDate,
+    endDate: req.body?.endDate,
+    reason: req.body?.reason,
+    startTime: req.body?.startTime,
+    endTime: req.body?.endTime,
+  };
+
+  try {
+    const updated = await leavesService.editLeave(id, input, actorEmail);
+    res.status(200).json(updated);
+  } catch (error) {
+    handleLeaveError(error, res, { user: userEmail, actor: actorEmail, leaveId: id, action: 'edit' });
   }
 }
 

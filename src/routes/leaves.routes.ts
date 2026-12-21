@@ -11,6 +11,7 @@ import {
   approveLeave,
   rejectLeave,
   cancelLeave,
+  editLeave,
   setCertificate,
 } from '../controllers/leaves.controller';
 
@@ -35,5 +36,6 @@ router.put('/:id/approve', approveLeave);
 router.put('/:id/reject', rejectLeave);
 router.put('/:id/cancel', cancelLeave);
 router.put('/:id/certificate', setCertificate);
+router.put('/:id', editLeave);
 
 export default router;

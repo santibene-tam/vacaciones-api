@@ -6,6 +6,7 @@ import {
   LeaveRequest,
   CreateLeaveRequestInput,
   CreateLeaveByAdminInput,
+  UpdateLeaveInput,
   LeaveStatus,
   LeaveError,
   LeaveErrorCode,
@@ -767,6 +768,277 @@ class LeavesService {
       cancelledBy: actor,
     };
     return googleSheetsService.updateLeaveRequest(id, updated);
+  }
+
+  /**
+   * Edita una licencia existente (merge + re-validación).
+   *
+   * Reglas:
+   *  - Debe existir y estar PENDING o APPROVED (REJECTED/CANCELLED son dead-letter).
+   *  - PENDING: edita dueño o RR. HH.; APPROVED: solo RR. HH.
+   *  - Dueño bloqueado si la licencia ya empezó. RR. HH. bypassa.
+   *  - El status no cambia nunca por efecto del edit.
+   *  - Re-corre validaciones completas sobre el resultado del merge,
+   *    excluyendo esta misma licencia de topes y overlap.
+   *  - Si el merge no cambia nada → NO_FIELDS_TO_UPDATE.
+   */
+  async editLeave(
+    id: string,
+    input: UpdateLeaveInput,
+    actorEmail: string
+  ): Promise<LeaveRequest> {
+    const leave = await this.getById(id);
+    if (!leave) {
+      throw new LeaveError(LeaveErrorCode.NOT_FOUND, 'Licencia no encontrada');
+    }
+    if (leave.status !== LeaveStatus.PENDING && leave.status !== LeaveStatus.APPROVED) {
+      throw new LeaveError(
+        LeaveErrorCode.NOT_PENDING,
+        `No se puede editar una licencia en estado ${leave.status}`
+      );
+    }
+
+    const actor = normalizeEmail(actorEmail);
+    const owner = normalizeEmail(leave.employeeEmail);
+    const isOwner = actor === owner;
+    const isHR = this.isHRApprover(actorEmail);
+
+    if (leave.status === LeaveStatus.APPROVED && !isHR) {
+      throw new LeaveError(
+        LeaveErrorCode.APPROVED_LEAVE_NEEDS_HR,
+        'Las licencias ya aprobadas solo las puede editar RR. HH.'
+      );
+    }
+    if (!isOwner && !isHR) {
+      throw new LeaveError(
+        LeaveErrorCode.NOT_OWNER,
+        'No podés editar una licencia que no es tuya'
+      );
+    }
+    // Dueño no puede editar una licencia ya iniciada; RR. HH. sí.
+    if (!isHR && !isDateAfterTodayInBuenosAires(leave.startDate)) {
+      throw new LeaveError(
+        LeaveErrorCode.ALREADY_STARTED,
+        'La licencia ya comenzó; contactá a RR. HH.'
+      );
+    }
+
+    // --- Merge patch sobre el estado existente ---------------------------
+    // Convenio de "limpiar" un campo string: mandar string vacío.
+    const cleanString = (v: string | undefined): string | undefined =>
+      v !== undefined && v.trim() === '' ? undefined : v;
+
+    const patchedType = input.leaveType ?? leave.leaveType;
+    const patchedStartDate = input.startDate ?? leave.startDate;
+    const patchedEndDate = input.endDate ?? leave.endDate;
+    const patchedReason =
+      input.reason !== undefined ? cleanString(input.reason) : leave.reason;
+
+    const finalStartTime =
+      input.startTime !== undefined ? cleanString(input.startTime) : leave.startTime;
+    const finalEndTime =
+      input.endTime !== undefined ? cleanString(input.endTime) : leave.endTime;
+    const isHoursResult = !!finalStartTime && !!finalEndTime;
+
+    // --- Validaciones estructurales --------------------------------------
+    const rule = getLeaveRule(patchedType);
+    if (!rule) {
+      throw new LeaveError(
+        LeaveErrorCode.INVALID_TYPE,
+        `Tipo de licencia inválido: ${patchedType}`
+      );
+    }
+    if (!isValidDateFormat(patchedStartDate) || !isValidDateFormat(patchedEndDate)) {
+      throw new LeaveError(LeaveErrorCode.INVALID_DATE_RANGE, 'Fechas en formato DD/MM/YYYY');
+    }
+    if (!isValidDateRange(patchedStartDate, patchedEndDate)) {
+      throw new LeaveError(
+        LeaveErrorCode.INVALID_DATE_RANGE,
+        'endDate debe ser igual o posterior a startDate'
+      );
+    }
+
+    if (isHoursResult) {
+      if (!rule.acceptsHours?.enabled) {
+        throw new LeaveError(
+          LeaveErrorCode.INVALID_TYPE,
+          `${rule.name} no acepta pedidos por horas`
+        );
+      }
+      if (!isValidTimeFormat(finalStartTime) || !isValidTimeFormat(finalEndTime)) {
+        throw new LeaveError(
+          LeaveErrorCode.INVALID_DATE_RANGE,
+          'startTime y endTime en formato HH:MM 24h'
+        );
+      }
+      if (patchedStartDate !== patchedEndDate) {
+        throw new LeaveError(
+          LeaveErrorCode.INVALID_DATE_RANGE,
+          'Una licencia por horas debe ser de un solo día'
+        );
+      }
+      if (parseTimeToMinutes(finalStartTime) >= parseTimeToMinutes(finalEndTime)) {
+        throw new LeaveError(
+          LeaveErrorCode.INVALID_DATE_RANGE,
+          'endTime debe ser posterior a startTime'
+        );
+      }
+      // Backfill solo aplica al dueño editando; RR. HH. no tiene cap.
+      if (!isHR) {
+        const backfill = rule.acceptsHours.backfillDays;
+        if (!isWithinBackfill(patchedStartDate, backfill)) {
+          throw new LeaveError(
+            LeaveErrorCode.INVALID_DATE_RANGE,
+            `La licencia por horas no puede ser de hace más de ${backfill} días`
+          );
+        }
+      }
+    }
+
+    // --- Métricas ---------------------------------------------------------
+    let days: number;
+    let hours: number | undefined;
+    if (isHoursResult) {
+      days = 0;
+      hours = hoursBetween(finalStartTime as string, finalEndTime as string);
+    } else {
+      days =
+        rule.unit === 'habiles'
+          ? calculateBusinessDays(patchedStartDate, patchedEndDate)
+          : countCalendarDays(patchedStartDate, patchedEndDate);
+      const expected = expectedDays(rule, days);
+      if (!expected.ok) {
+        throw new LeaveError(
+          LeaveErrorCode.INVALID_DAYS,
+          `Esta licencia requiere ${expected.expected}. Enviaste ${days} ${rule.unit}.`
+        );
+      }
+    }
+
+    // Art. 160
+    if (
+      !isHoursResult &&
+      rule.mustIncludeBusinessDay &&
+      !rangeHasBusinessDay(patchedStartDate, patchedEndDate)
+    ) {
+      throw new LeaveError(
+        LeaveErrorCode.MISSING_BUSINESS_DAY,
+        'La licencia cae íntegra en días no laborables; debe incluir al menos un día hábil (art. 160 LCT)'
+      );
+    }
+
+    // --- Topes y overlap (self-exclude via filtro por id) ----------------
+    const existingLeaves = await googleSheetsService.getLeaveRequestsByEmployee(
+      leave.employeeEmail
+    );
+    const activeLeaves = existingLeaves.filter(
+      (l) =>
+        l.id !== id &&
+        (l.status === LeaveStatus.PENDING || l.status === LeaveStatus.APPROVED)
+    );
+
+    if (!isHoursResult) {
+      this.validateAnnualCap(rule, patchedStartDate, days, activeLeaves);
+    }
+
+    const newStart = parseDate(patchedStartDate);
+    const newEnd = parseDate(patchedEndDate);
+
+    const leaveOverlap = activeLeaves.some((l) => {
+      const s = parseDate(l.startDate);
+      const e = parseDate(l.endDate);
+      const dayOverlap = newStart <= e && newEnd >= s;
+      if (!dayOverlap) return false;
+      const bothHours =
+        isHoursResult &&
+        l.unit === 'horas' &&
+        l.startTime &&
+        l.endTime &&
+        patchedStartDate === l.startDate;
+      if (bothHours) {
+        return timeRangesOverlap(
+          finalStartTime as string,
+          finalEndTime as string,
+          l.startTime as string,
+          l.endTime as string
+        );
+      }
+      return true;
+    });
+    if (leaveOverlap) {
+      throw new LeaveError(
+        LeaveErrorCode.OVERLAP,
+        isHoursResult
+          ? 'El rango horario se solapa con otra licencia ese día'
+          : 'La licencia se solapa con otra licencia pendiente o aprobada'
+      );
+    }
+
+    const holidays = await googleSheetsService.getRequestsByEmployee(leave.employeeEmail);
+    const holidayOverlap = holidays.some((h: HolidayRequest) => {
+      if (h.status !== RequestStatus.PENDING && h.status !== RequestStatus.APPROVED) {
+        return false;
+      }
+      const s = parseDate(h.startDate);
+      const e = parseDate(h.endDate);
+      return newStart <= e && newEnd >= s;
+    });
+    if (holidayOverlap) {
+      throw new LeaveError(
+        LeaveErrorCode.OVERLAP,
+        'La licencia se solapa con una solicitud de vacaciones pendiente o aprobada'
+      );
+    }
+
+    // --- Detectar cambios reales -----------------------------------------
+    const nextUnit: 'corridos' | 'habiles' | 'horas' = isHoursResult ? 'horas' : rule.unit;
+    const didChange =
+      rule.code !== leave.leaveType ||
+      patchedStartDate !== leave.startDate ||
+      patchedEndDate !== leave.endDate ||
+      days !== leave.days ||
+      nextUnit !== leave.unit ||
+      (patchedReason || '') !== (leave.reason || '') ||
+      (finalStartTime || '') !== (leave.startTime || '') ||
+      (finalEndTime || '') !== (leave.endTime || '') ||
+      (hours ?? 0) !== (leave.hours ?? 0);
+
+    if (!didChange) {
+      throw new LeaveError(
+        LeaveErrorCode.NO_FIELDS_TO_UPDATE,
+        'No hay cambios para aplicar'
+      );
+    }
+
+    const now = formatTimestamp(new Date());
+    const updated: LeaveRequest = {
+      ...leave,
+      leaveType: rule.code,
+      startDate: patchedStartDate,
+      endDate: patchedEndDate,
+      days,
+      unit: nextUnit,
+      reason: patchedReason,
+      startTime: isHoursResult ? finalStartTime : undefined,
+      endTime: isHoursResult ? finalEndTime : undefined,
+      hours: isHoursResult ? hours : undefined,
+      editedAt: now,
+      editedBy: actor,
+    };
+
+    const saved = await googleSheetsService.updateLeaveRequest(id, updated);
+
+    logger.info(
+      {
+        leaveId: id,
+        actor,
+        role: isHR ? 'hr' : 'owner',
+        prevStatus: leave.status,
+      },
+      'Licencia editada'
+    );
+
+    return saved;
   }
 
   /**

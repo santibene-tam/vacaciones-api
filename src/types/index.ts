@@ -223,6 +223,12 @@ export interface LeaveRequest {
   rejectionReason?: string;
   cancelledAt?: string;
   cancelledBy?: string;
+  /**
+   * Timestamp y actor de la última edición (sobreescribe en cada edit).
+   * Se setean solo si hubo cambio real en algún campo editable.
+   */
+  editedAt?: string;
+  editedBy?: string;
   source: 'web' | 'slack' | 'api';
   /**
    * Email de quien creó el registro. Si lo pidió el propio empleado, coincide
@@ -252,6 +258,25 @@ export interface CreateLeaveRequestInput {
   startTime?: string;
   /** Hora de fin. Formato "HH:MM" 24h. Debe ser > startTime. */
   endTime?: string;
+}
+
+/**
+ * Patch para editar una licencia. Todos los campos son opcionales — solo
+ * lo que cambia. El service aplica merge sobre el LeaveRequest existente
+ * y re-corre las validaciones completas (tipo, rango, días, art. 160,
+ * tope anual, overlap self-exclude).
+ *
+ * `editedBy` solo se usa cuando el JWT es API key (SilvIA). Con JWT humano
+ * se ignora y el actor sale de req.user.email.
+ */
+export interface UpdateLeaveInput {
+  leaveType?: LeaveType;
+  startDate?: string; // DD/MM/YYYY
+  endDate?: string; // DD/MM/YYYY
+  reason?: string;
+  startTime?: string;
+  endTime?: string;
+  editedBy?: string;
 }
 
 /**
@@ -295,6 +320,8 @@ export enum LeaveErrorCode {
   MISSING_CANCELLED_BY = 'MISSING_CANCELLED_BY',
   MISSING_HR_EMAIL = 'MISSING_HR_EMAIL',
   APPROVED_LEAVE_NEEDS_HR = 'APPROVED_LEAVE_NEEDS_HR',
+  MISSING_EDITED_BY = 'MISSING_EDITED_BY',
+  NO_FIELDS_TO_UPDATE = 'NO_FIELDS_TO_UPDATE',
 }
 
 export class LeaveError extends Error {
