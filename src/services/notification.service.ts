@@ -42,33 +42,91 @@ async function postToWebhook(payload: any) {
   }
 }
 
+/**
+ * Dominios internos de la empresa. Si el email de la planilla no se encuentra
+ * en Slack, se reintenta cambiando el dominio por cada uno de estos. Resuelve
+ * el drift histórico donde la planilla tiene `@tamevolution.com` pero el
+ * aprobador está en Slack con `@theappmaster.com` (o viceversa), sin
+ * requerir que RR. HH. corrija los emails en la planilla.
+ */
+const INTERNAL_DOMAINS = ['tamevolution.com', 'theappmaster.com'];
+
+/**
+ * Intenta un lookup contra Slack. Devuelve el userId si lo encontró, `null`
+ * si Slack devolvió `users_not_found` (caso recuperable con otro email), o
+ * `undefined` si el error es irrecuperable (token malo, red caída, etc.) —
+ * en ese caso el caller no debe seguir probando variantes.
+ */
+async function tryLookup(email: string): Promise<string | null | undefined> {
+  try {
+    const resp = await slackClient!.users.lookupByEmail({ email });
+    return resp.user?.id || null;
+  } catch (err) {
+    const slackErr = (err as any)?.data || (err as any)?.error || null;
+    const code = slackErr?.error;
+
+    if (code === 'users_not_found') {
+      return null;
+    }
+    if (code === 'not_allowed_token_type') {
+      logger.error(
+        { err, email },
+        'Slack API error: token type not allowed for users.lookupByEmail.\n' +
+          "Make sure SLACK_BOT_TOKEN is a Bot User OAuth Token (starts with 'xoxb-') and that the app is installed to the workspace with the scopes: users:read.email, chat:write, conversations:write (or im:write)."
+      );
+      return undefined;
+    }
+    logger.warn({ err, email }, 'Slack lookupByEmail failed');
+    return undefined;
+  }
+}
+
 async function getSlackUserIdByEmail(email: string): Promise<string | null> {
   const key = email.toLowerCase();
   if (emailToSlackId.has(key)) return emailToSlackId.get(key)!;
 
   if (!slackClient) return null;
 
-  try {
-    const resp = await slackClient.users.lookupByEmail({ email });
-    const id = resp.user?.id || null;
-    if (id) emailToSlackId.set(key, id);
-    return id;
-  } catch (err) {
-    // Detect common token-type error and give actionable guidance
-    const slackErr = (err as any)?.data || (err as any)?.error || null;
-    if (slackErr && slackErr.error === 'not_allowed_token_type') {
-      logger.error(
-        { err, email },
-        'Slack API error: token type not allowed for users.lookupByEmail.\n' +
-          "Make sure SLACK_BOT_TOKEN is a Bot User OAuth Token (starts with 'xoxb-') and that the app is installed to the workspace with the scopes: users:read.email, chat:write, conversations:write (or im:write).\n" +
-          'If you only have an app-level token (xapp-...) or an incoming-webhook, users.lookupByEmail will fail with this error. Reinstall the app with the correct bot scopes and use the Bot User OAuth Token as SLACK_BOT_TOKEN.'
-      );
-      return null;
-    }
-
-    logger.warn({ err, email }, "Couldn't find Slack user by email");
+  // Intento 1: email tal cual.
+  const first = await tryLookup(email);
+  if (first) {
+    emailToSlackId.set(key, first);
+    return first;
+  }
+  if (first === undefined) {
+    // Error irrecuperable (token/red): no probar variantes.
     return null;
   }
+
+  // Intento 2..N: probar cambiando el dominio por cada dominio interno
+  // distinto del actual. Útil para el drift planilla/Slack.
+  const atIdx = email.lastIndexOf('@');
+  if (atIdx <= 0) return null;
+  const localPart = email.slice(0, atIdx);
+  const currentDomain = email.slice(atIdx + 1).toLowerCase();
+  const alternatives = INTERNAL_DOMAINS.filter((d) => d !== currentDomain);
+
+  for (const altDomain of alternatives) {
+    const altEmail = `${localPart}@${altDomain}`;
+    const id = await tryLookup(altEmail);
+    if (id) {
+      logger.info(
+        { planillaEmail: email, slackEmail: altEmail },
+        'Slack user encontrado con dominio alternativo — considerar corregir el email en la planilla'
+      );
+      // Cacheamos bajo la clave original (lo que llega de la planilla)
+      // para que el próximo lookup sea inmediato sin repetir el fallback.
+      emailToSlackId.set(key, id);
+      return id;
+    }
+    if (id === undefined) return null;
+  }
+
+  logger.warn(
+    { email, triedAlternatives: alternatives },
+    "Slack user no encontrado ni con el email de la planilla ni con dominios alternativos"
+  );
+  return null;
 }
 
 async function dmUserByEmail(email: string, text: string, blocks?: any[]) {
@@ -477,6 +535,14 @@ function buildRequestCancelledText(
 }
 
 export default {
+  /**
+   * Expuesto solo para scripts de diagnóstico. Hace lookup del email contra
+   * Slack (incluyendo fallback de dominios internos). No usar en runtime.
+   */
+  lookupSlackUserForDiagnostic(email: string): Promise<string | null> {
+    return getSlackUserIdByEmail(email);
+  },
+
   async notifyRequestCreated(request: HolidayRequest) {
     const results: Array<any> = [];
 
@@ -651,6 +717,96 @@ export default {
     }
 
     return { ok: true, details: results };
+  },
+
+  /**
+   * DM al empleado dueño cuando RR. HH. editó su solicitud APPROVED y
+   * cambiaron las fechas. Incluye antes/después y quién editó.
+   *
+   * Fire-and-forget: si falla, el edit igual se persiste. El controller decide
+   * cuándo dispararlo (solo cuando prev.status === APPROVED, actor es RR. HH.,
+   * actor !== owner, y cambió startDate o endDate).
+   */
+  async notifyRequestEditedByRRHH(
+    request: HolidayRequest,
+    prevStartDate: string,
+    prevEndDate: string,
+    editorEmail: string
+  ) {
+    const url = `${config.frontendUrl}/dashboard`;
+    const daysLabel = request.totalDays === 1 ? 'día hábil' : 'días hábiles';
+
+    const text =
+      `✏️ RR. HH. (*${editorEmail}*) actualizó tus vacaciones aprobadas.\n` +
+      `• Antes: *${prevStartDate}* al *${prevEndDate}*\n` +
+      `• Ahora: *${request.startDate}* al *${request.endDate}* (${request.totalDays} ${daysLabel})\n` +
+      `Si no estás de acuerdo, respondé a RR. HH. a la brevedad. Ver: ${url}`;
+
+    const blocks: any[] = [
+      {
+        type: 'header',
+        text: {
+          type: 'plain_text',
+          text: '✏️ Vacaciones aprobadas actualizadas',
+          emoji: true,
+        },
+      },
+      {
+        type: 'section',
+        text: {
+          type: 'mrkdwn',
+          text: `RR. HH. (*${editorEmail}*) actualizó tus vacaciones aprobadas.`,
+        },
+      },
+      { type: 'divider' },
+      {
+        type: 'section',
+        fields: [
+          { type: 'mrkdwn', text: `*Antes:*\n${prevStartDate} al ${prevEndDate}` },
+          { type: 'mrkdwn', text: `*Ahora:*\n${request.startDate} al ${request.endDate}` },
+          {
+            type: 'mrkdwn',
+            text: `*Días hábiles:*\n${request.totalDays} ${daysLabel}`,
+          },
+          { type: 'mrkdwn', text: `*ID Solicitud:*\n\`${request.id}\`` },
+        ],
+      },
+      { type: 'divider' },
+      {
+        type: 'actions',
+        elements: [
+          {
+            type: 'button',
+            text: { type: 'plain_text', text: '📄 Ver Detalles', emoji: true },
+            url,
+            action_id: 'view_request',
+          },
+        ],
+      },
+      {
+        type: 'context',
+        elements: [
+          {
+            type: 'mrkdwn',
+            text: '💬 Si no estás de acuerdo con el cambio, respondé a RR. HH. a la brevedad.',
+          },
+        ],
+      },
+    ];
+
+    try {
+      const dm = await dmUserByEmail(request.employeeEmail, text, blocks);
+      if (!dm?.ok) {
+        return postToWebhook({ text, blocks });
+      }
+      return { ok: true };
+    } catch (err) {
+      logger.warn(
+        { err, requestId: request.id },
+        'Error sending RRHH-edit DM to employee; falling back to webhook'
+      );
+      return postToWebhook({ text, blocks });
+    }
   },
 
   // ==================== LEAVES NOTIFICATIONS ====================

@@ -1,16 +1,24 @@
 import { Response } from 'express';
 import { AuthenticatedRequest } from '../middleware/auth';
 import requestsService from '../services/requests.service';
+import googleSheetsService from '../services/googleSheets.service';
 import logger from '../utils/logger';
 import notificationService from '../services/notification.service';
 import {
   CreateHolidayRequestInput,
+  UpdateHolidayRequestInput,
   ApprovalAction,
+  ApprovalStatus,
   RequestStatus,
   CancelErrorCode,
   CancelRequestError,
+  EditRequestError,
+  EditRequestErrorCode,
 } from '../types';
 import { parseDate } from '../utils/dateUtils';
+
+const normalizeEmail = (email: string | undefined | null): string =>
+  (email ?? '').trim().toLowerCase();
 
 /**
  * Map a cancellation error code to its HTTP status.
@@ -23,6 +31,25 @@ const CANCEL_CODE_TO_HTTP: Record<CancelErrorCode, number> = {
   [CancelErrorCode.NOT_OWNER]: 403,
   [CancelErrorCode.HAS_PARTIAL_APPROVAL]: 403,
   [CancelErrorCode.MISSING_CANCELLED_BY]: 400,
+};
+
+/**
+ * Map an edit-request error code to its HTTP status.
+ */
+const EDIT_CODE_TO_HTTP: Record<EditRequestErrorCode, number> = {
+  [EditRequestErrorCode.NOT_FOUND]: 404,
+  [EditRequestErrorCode.NOT_EDITABLE]: 409,
+  [EditRequestErrorCode.ALREADY_STARTED]: 409,
+  [EditRequestErrorCode.NOT_OWNER]: 403,
+  [EditRequestErrorCode.APPROVED_NEEDS_HR]: 403,
+  [EditRequestErrorCode.PARTIAL_APPROVAL_NEEDS_HR]: 403,
+  [EditRequestErrorCode.NO_FIELDS_TO_UPDATE]: 400,
+  [EditRequestErrorCode.MISSING_EDITED_BY]: 400,
+  [EditRequestErrorCode.INVALID_DATE_RANGE]: 400,
+  [EditRequestErrorCode.OUT_OF_PERIODS]: 400,
+  [EditRequestErrorCode.INSUFFICIENT_DAYS_CURRENT]: 400,
+  [EditRequestErrorCode.INSUFFICIENT_DAYS_NEXT]: 400,
+  [EditRequestErrorCode.OVERLAP]: 409,
 };
 
 /**
@@ -488,5 +515,125 @@ export async function deleteRequest(req: AuthenticatedRequest, res: Response): P
       'Unexpected error cancelling request'
     );
     res.status(500).json({ error: 'Failed to cancel request' });
+  }
+}
+
+/**
+ * PUT /api/requests/:id
+ * Edita una solicitud de vacaciones existente (merge + re-validación completa).
+ *
+ * Resolver del actor:
+ *   - JWT humano: actor = req.user.email. body.editedBy se ignora.
+ *   - API key:    actor = body.editedBy (obligatorio). Si falta: 400 MISSING_EDITED_BY.
+ *
+ * Después de un edit exitoso, dispara dos notificaciones condicionales
+ * (fire-and-forget):
+ *  1. RR. HH. editó APPROVED y cambiaron las fechas → DM al empleado dueño
+ *     con antes/después (notifyRequestEditedByRRHH).
+ *  2. RR. HH. editó PENDING con aprobación parcial → DM al nuevo
+ *     currentApprover (reusa notifyRequestCreated).
+ *
+ * Códigos de error devueltos con shape { error, code }:
+ *   400 MISSING_EDITED_BY | INVALID_DATE_RANGE | OUT_OF_PERIODS |
+ *       INSUFFICIENT_DAYS_CURRENT | INSUFFICIENT_DAYS_NEXT | NO_FIELDS_TO_UPDATE
+ *   403 NOT_OWNER | APPROVED_NEEDS_HR | PARTIAL_APPROVAL_NEEDS_HR
+ *   404 NOT_FOUND
+ *   409 NOT_EDITABLE | ALREADY_STARTED | OVERLAP
+ */
+export async function editRequest(req: AuthenticatedRequest, res: Response): Promise<void> {
+  const userEmail = req.user?.email;
+  const { id } = req.params;
+
+  if (!userEmail) {
+    res.status(401).json({ error: 'User not authenticated' });
+    return;
+  }
+
+  // Resolver actor: JWT → email del token. API key → body.editedBy.
+  let actorEmail: string;
+  if (req.user?.isApiKey) {
+    const raw = typeof req.body?.editedBy === 'string' ? req.body.editedBy.trim() : '';
+    if (!raw) {
+      res.status(400).json({
+        error: 'Falta editedBy en el body',
+        code: EditRequestErrorCode.MISSING_EDITED_BY,
+      });
+      return;
+    }
+    actorEmail = raw;
+  } else {
+    actorEmail = userEmail;
+  }
+
+  const input: UpdateHolidayRequestInput = {
+    startDate: req.body?.startDate,
+    endDate: req.body?.endDate,
+  };
+
+  // Snapshot previo para que el controller pueda decidir qué notificar
+  // (necesita el estado y fechas de ANTES del edit).
+  const prev = await requestsService.getRequestById(id);
+
+  try {
+    const updated = await requestsService.editRequest(id, input, actorEmail);
+
+    // --- Notificaciones (fire-and-forget) ---
+    const isRRHH = await googleSheetsService.isRRHH(actorEmail);
+    const actorIsOwner =
+      normalizeEmail(actorEmail) === normalizeEmail(updated.employeeEmail);
+
+    // (1) RR. HH. editó APPROVED y cambiaron las fechas → avisar al empleado.
+    if (
+      prev &&
+      prev.status === RequestStatus.APPROVED &&
+      isRRHH &&
+      !actorIsOwner &&
+      (prev.startDate !== updated.startDate || prev.endDate !== updated.endDate)
+    ) {
+      notificationService
+        .notifyRequestEditedByRRHH(updated, prev.startDate, prev.endDate, actorEmail)
+        .catch((err) =>
+          logger.error({ err, requestId: id }, 'Failed to notify employee after RRHH edit')
+        );
+    }
+
+    // (2) Reset de cadena por RR. HH. → avisar al nuevo currentApprover.
+    // Detección: prev tenía partial approval y updated tiene approver1 PENDING
+    // sin date (el reset se aplicó).
+    if (
+      prev &&
+      prev.status === RequestStatus.PENDING &&
+      requestsService.hasPartialApproval(prev) &&
+      updated.approver1.status === ApprovalStatus.PENDING &&
+      updated.approver1.date === ''
+    ) {
+      notificationService
+        .notifyRequestCreated(updated)
+        .catch((err) =>
+          logger.error({ err, requestId: id }, 'Failed to notify after edit-reset')
+        );
+    }
+
+    logger.info(
+      { requestId: id, actor: actorEmail, role: isRRHH ? 'rrhh' : 'owner' },
+      'Holiday request edited via API'
+    );
+    res.status(200).json(updated);
+  } catch (error: any) {
+    if (error instanceof EditRequestError) {
+      const status = EDIT_CODE_TO_HTTP[error.code];
+      logger.info(
+        { requestId: id, actor: actorEmail, code: error.code },
+        'Edit refused by business rule'
+      );
+      res.status(status).json({ error: error.message, code: error.code });
+      return;
+    }
+
+    logger.error(
+      { error, user: userEmail, actor: actorEmail, requestId: id },
+      'Unexpected error editing request'
+    );
+    res.status(500).json({ error: 'Failed to edit holiday request' });
   }
 }

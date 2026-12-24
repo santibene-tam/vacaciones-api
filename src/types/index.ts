@@ -121,6 +121,18 @@ export interface HolidayRequest {
   updatedAt: string;
   cancelledAt?: string; // ISO timestamp; only present when status === CANCELLED
   cancelledBy?: string; // Email of who cancelled (owner or RRHH)
+  /**
+   * Timestamp y actor de la última edición vía `PUT /api/requests/:id`
+   * (sobreescribe en cada edit). Se setean solo si hubo cambio real.
+   */
+  editedAt?: string;
+  editedBy?: string;
+  /**
+   * ID del evento en Google Calendar creado al aprobarse la solicitud.
+   * Se setea solo cuando `status === APPROVED` y la publicación fue exitosa.
+   * Permite update/delete del evento ante edición o cancelación posterior.
+   */
+  calendarEventId?: string;
 }
 
 export interface CreateHolidayRequestInput {
@@ -130,6 +142,51 @@ export interface CreateHolidayRequestInput {
 
 export interface CancelRequestInput {
   cancelledBy?: string; // Required with API key auth; ignored with JWT auth
+}
+
+/**
+ * Patch para editar una solicitud de vacaciones. Todos los campos opcionales
+ * — solo lo que cambia. El service aplica merge sobre el HolidayRequest
+ * existente y re-corre las validaciones completas (rango, días hábiles,
+ * períodos current/next, saldo con self-exclude, overlap con self-exclude).
+ *
+ * `editedBy` solo se usa cuando el JWT es API key (SilvIA). Con JWT humano
+ * se ignora y el actor sale de req.user.email.
+ */
+export interface UpdateHolidayRequestInput {
+  startDate?: string; // DD/MM/YYYY
+  endDate?: string; // DD/MM/YYYY
+  editedBy?: string;
+}
+
+/**
+ * Códigos estables de error para el flujo de edición de vacaciones.
+ * El controller mapea el code → HTTP status.
+ */
+export enum EditRequestErrorCode {
+  NOT_FOUND = 'NOT_FOUND',
+  NOT_EDITABLE = 'NOT_EDITABLE', // status === REJECTED | CANCELLED
+  ALREADY_STARTED = 'ALREADY_STARTED', // dueño editando una ya iniciada
+  NOT_OWNER = 'NOT_OWNER',
+  APPROVED_NEEDS_HR = 'APPROVED_NEEDS_HR',
+  PARTIAL_APPROVAL_NEEDS_HR = 'PARTIAL_APPROVAL_NEEDS_HR', // dueño con chain parcial
+  NO_FIELDS_TO_UPDATE = 'NO_FIELDS_TO_UPDATE',
+  MISSING_EDITED_BY = 'MISSING_EDITED_BY',
+  INVALID_DATE_RANGE = 'INVALID_DATE_RANGE',
+  OUT_OF_PERIODS = 'OUT_OF_PERIODS', // cae fuera de current + next
+  INSUFFICIENT_DAYS_CURRENT = 'INSUFFICIENT_DAYS_CURRENT',
+  INSUFFICIENT_DAYS_NEXT = 'INSUFFICIENT_DAYS_NEXT',
+  OVERLAP = 'OVERLAP',
+}
+
+export class EditRequestError extends Error {
+  constructor(
+    public code: EditRequestErrorCode,
+    message: string
+  ) {
+    super(message);
+    this.name = 'EditRequestError';
+  }
 }
 
 export interface ApprovalActionInput {
@@ -245,6 +302,12 @@ export interface LeaveRequest {
   startTime?: string;
   endTime?: string;
   hours?: number;
+  /**
+   * ID del evento en Google Calendar asociado. Se setea cuando la licencia
+   * queda APPROVED (ya sea al crearse por RR. HH. o al aprobarse una
+   * PENDING). Permite update/delete del evento ante edición/cancelación.
+   */
+  calendarEventId?: string;
 }
 
 export interface CreateLeaveRequestInput {

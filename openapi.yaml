@@ -351,6 +351,142 @@ paths:
         '500':
           $ref: '#/components/responses/InternalError'
 
+  /api/requests/{id}:
+    put:
+      tags: [Requests]
+      operationId: editRequest
+      summary: Editar una solicitud (merge + re-validación)
+      description: |
+        Edita `startDate` y/o `endDate` de una solicitud existente. Aplica merge
+        sobre el estado actual y re-corre validaciones completas (formato,
+        rango, días hábiles > 0, períodos current/next, saldo con self-exclude,
+        overlap con self-exclude). El `status` **nunca** cambia como efecto
+        directo del edit.
+
+        **Quién puede editar:**
+        - **PENDING sin ningún approver que haya actuado:** dueño o RR. HH.
+        - **PENDING con aprobación parcial:** solo RR. HH. Resetea la cadena
+          (approver1/2/3 vuelven a PENDING sin date, `currentApprover` vuelve al
+          approver1) y notifica al nuevo currentApprover.
+        - **APPROVED:** solo RR. HH. Ajusta el saldo del empleado (delta
+          posiblemente negativo) y notifica al dueño por Slack con antes/después.
+        - **REJECTED / CANCELLED:** nadie — `409 NOT_EDITABLE`.
+
+        **Reglas transversales:**
+        - Dueño bloqueado si la solicitud ya empezó (`ALREADY_STARTED`).
+          RR. HH. bypassa.
+        - Saldo (`daysRemaining`/`daysRemainingNextPeriod`) aplica a todos,
+          incluido RR. HH. (para dar más días, ajustar `Empleados` primero).
+        - Si la actualización del saldo falla, se hace rollback a la fila
+          original y se propaga el error.
+
+        **Body:**
+        - **JWT humano:** `editedBy` se ignora; el actor sale del token.
+        - **API key:** `editedBy` es obligatorio (si falta → `400 MISSING_EDITED_BY`).
+
+        Shape de error estándar: `{ error, code }` donde `code` es un valor
+        del enum `EditRequestErrorCode`.
+      parameters:
+        - $ref: '#/components/parameters/RequestIdPath'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateHolidayRequestInput'
+            examples:
+              ownerMovesDates:
+                summary: Dueño mueve fechas de una PENDING sin aprobaciones
+                value:
+                  startDate: '22/12/2026'
+                  endDate: '26/12/2026'
+              apiKeyAsHR:
+                summary: API key editando una APPROVED en nombre de RR. HH.
+                value:
+                  startDate: '15/01/2027'
+                  endDate: '19/01/2027'
+                  editedBy: rrhh@tamevolution.com
+      responses:
+        '200':
+          description: Solicitud actualizada
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HolidayRequest'
+        '400':
+          description: |
+            Error de validación. Incluye `MISSING_EDITED_BY`,
+            `INVALID_DATE_RANGE`, `OUT_OF_PERIODS`,
+            `INSUFFICIENT_DAYS_CURRENT`, `INSUFFICIENT_DAYS_NEXT`,
+            `NO_FIELDS_TO_UPDATE`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EditRequestError'
+              examples:
+                insufficientCurrent:
+                  value:
+                    error: 'Días insuficientes en período actual. Solicitado: 7, disponible: 5'
+                    code: INSUFFICIENT_DAYS_CURRENT
+                outOfPeriods:
+                  value:
+                    error: Las fechas caen fuera del período actual y el próximo
+                    code: OUT_OF_PERIODS
+                noFields:
+                  value:
+                    error: No hay cambios para aplicar
+                    code: NO_FIELDS_TO_UPDATE
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: |
+            Sin permisos: `NOT_OWNER`, `APPROVED_NEEDS_HR` o
+            `PARTIAL_APPROVAL_NEEDS_HR`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EditRequestError'
+              examples:
+                approvedNeedsHR:
+                  value:
+                    error: Las vacaciones aprobadas solo las puede editar RR. HH.
+                    code: APPROVED_NEEDS_HR
+                partialApprovalNeedsHR:
+                  value:
+                    error: Un aprobador ya actuó; contactá a RR. HH. para editar
+                    code: PARTIAL_APPROVAL_NEEDS_HR
+        '404':
+          description: La solicitud no existe
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EditRequestError'
+              example:
+                error: Solicitud no encontrada
+                code: NOT_FOUND
+        '409':
+          description: |
+            Conflicto: `NOT_EDITABLE` (rejected/cancelled),
+            `ALREADY_STARTED` (dueño sobre una ya iniciada), o `OVERLAP`
+            con otra solicitud pendiente/aprobada.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EditRequestError'
+              examples:
+                notEditable:
+                  value:
+                    error: No se puede editar una solicitud cancelled
+                    code: NOT_EDITABLE
+                alreadyStarted:
+                  value:
+                    error: La solicitud ya comenzó; contactá a RR. HH.
+                    code: ALREADY_STARTED
+                overlap:
+                  value:
+                    error: La solicitud se solapa con otra pendiente o aprobada
+                    code: OVERLAP
+
   /api/requests/{id}/approve:
     put:
       tags: [Requests]
@@ -1425,6 +1561,69 @@ components:
           format: email
           description: Email del actor que canceló (dueño o RRHH). Solo presente si `status === CANCELLED`.
           example: ana.perez@tamevolution.com
+        editedAt:
+          type: string
+          format: date-time
+          description: |
+            Timestamp de la última edición vía `PUT /api/requests/{id}`.
+            Nullable; solo presente si la solicitud fue editada al menos una vez.
+          example: '2026-11-25T10:12:00.000Z'
+        editedBy:
+          type: string
+          format: email
+          description: |
+            Email del actor de la última edición (dueño o RR. HH.). Nullable;
+            solo presente si la solicitud fue editada al menos una vez.
+          example: rrhh@tamevolution.com
+
+    UpdateHolidayRequestInput:
+      type: object
+      description: |
+        Body de `PUT /api/requests/{id}`. Todos los campos son opcionales
+        — se mergean sobre el estado actual. Con JWT humano, `editedBy` se
+        ignora. Con API key, `editedBy` es obligatorio.
+      properties:
+        startDate:
+          type: string
+          pattern: '^\d{2}/\d{2}/\d{4}$'
+          example: '15/12/2026'
+        endDate:
+          type: string
+          pattern: '^\d{2}/\d{2}/\d{4}$'
+          example: '19/12/2026'
+        editedBy:
+          type: string
+          format: email
+          description: |
+            **Solo API key.** Email del actor que edita. Puede ser el dueño
+            o RR. HH.
+
+    EditRequestErrorCode:
+      type: string
+      enum:
+        - NOT_FOUND
+        - NOT_EDITABLE
+        - ALREADY_STARTED
+        - NOT_OWNER
+        - APPROVED_NEEDS_HR
+        - PARTIAL_APPROVAL_NEEDS_HR
+        - NO_FIELDS_TO_UPDATE
+        - MISSING_EDITED_BY
+        - INVALID_DATE_RANGE
+        - OUT_OF_PERIODS
+        - INSUFFICIENT_DAYS_CURRENT
+        - INSUFFICIENT_DAYS_NEXT
+        - OVERLAP
+
+    EditRequestError:
+      type: object
+      required: [error, code]
+      properties:
+        error:
+          type: string
+          description: Mensaje legible (puede traducirse).
+        code:
+          $ref: '#/components/schemas/EditRequestErrorCode'
 
     Feriado:
       type: object

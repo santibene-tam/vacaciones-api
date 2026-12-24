@@ -1,4 +1,5 @@
 import googleSheetsService from './googleSheets.service';
+import calendarService from './calendar.service';
 import logger from '../utils/logger';
 import config from '../config';
 import { getLeaveRule, LEAVE_RULES } from '../config/leaveRules';
@@ -84,6 +85,17 @@ function isWithinBackfill(startDateStr: string, backfillDays: number): boolean {
   // startDate puede ser hoy (diff=0), futura (diff<0), o hasta backfillDays
   // hacia atrás (diff<=backfillDays).
   return diffDays <= backfillDays;
+}
+
+/**
+ * Título del evento para una licencia. Usa el nombre legible de la regla
+ * ("Nacimiento de hijo", "Matrimonio", etc.) + nombre del empleado.
+ * Si el tipo no tiene regla cargada, cae al código crudo.
+ */
+function buildLeaveEventSummary(leave: LeaveRequest): string {
+  const rule = getLeaveRule(leave.leaveType);
+  const typeLabel = rule?.name || leave.leaveType;
+  return `Licencia ${typeLabel} — ${leave.employeeName}`;
 }
 
 /**
@@ -603,12 +615,26 @@ class LeavesService {
 
     const created = await googleSheetsService.createLeaveRequest(leave);
 
+    // Publicar en el calendario (nace APPROVED). Fail-open: si no se puede,
+    // la licencia queda creada igual y el evento se puede re-crear después.
+    const eventId = await calendarService.createEvent({
+      summary: buildLeaveEventSummary(created),
+      startDate: created.startDate,
+      endDate: created.endDate,
+      description: `Licencia ${created.id}\nEmpleado: ${created.employeeEmail}\nCargada por RR. HH.: ${hrEmailNormalized}`,
+    });
+    if (eventId) {
+      created.calendarEventId = eventId;
+      await googleSheetsService.updateLeaveRequest(created.id, created);
+    }
+
     logger.info(
       {
         leaveId: created.id,
         employee: input.employeeEmail,
         type: rule.code,
         createdBy: hrEmailNormalized,
+        calendarEventId: eventId,
         ...(isHoursRequest ? { hours } : { days }),
       },
       'Licencia creada por RR. HH. en nombre de empleado'
@@ -672,12 +698,25 @@ class LeavesService {
     }
 
     const now = formatTimestamp(new Date());
+    const hrNormalized = normalizeEmail(hrEmail);
     const updated: LeaveRequest = {
       ...leave,
       status: LeaveStatus.APPROVED,
-      hrApproverEmail: normalizeEmail(hrEmail),
+      hrApproverEmail: hrNormalized,
       decidedAt: now,
     };
+
+    // Publicar en el calendario al pasar a APPROVED. Fail-open.
+    const eventId = await calendarService.createEvent({
+      summary: buildLeaveEventSummary(updated),
+      startDate: updated.startDate,
+      endDate: updated.endDate,
+      description: `Licencia ${updated.id}\nEmpleado: ${updated.employeeEmail}\nAprobada por: ${hrNormalized}`,
+    });
+    if (eventId) {
+      updated.calendarEventId = eventId;
+    }
+
     return googleSheetsService.updateLeaveRequest(id, updated);
   }
 
@@ -767,6 +806,11 @@ class LeavesService {
       cancelledAt: now,
       cancelledBy: actor,
     };
+
+    // Borrar el evento del calendario si existía (solo las que estaban
+    // APPROVED tienen eventId). Fail-open: el delete no bloquea la cancelación.
+    await calendarService.deleteEvent(leave.calendarEventId);
+
     return googleSheetsService.updateLeaveRequest(id, updated);
   }
 
@@ -1027,6 +1071,17 @@ class LeavesService {
     };
 
     const saved = await googleSheetsService.updateLeaveRequest(id, updated);
+
+    // Si la licencia estaba APPROVED, sincronizar el evento del calendario.
+    // Status no cambia por el edit (invariante del service), así que si tenía
+    // eventId sigue siendo válido actualizar en lugar de recrear.
+    if (leave.status === LeaveStatus.APPROVED) {
+      await calendarService.updateEvent(leave.calendarEventId, {
+        summary: buildLeaveEventSummary(updated),
+        startDate: updated.startDate,
+        endDate: updated.endDate,
+      });
+    }
 
     logger.info(
       {

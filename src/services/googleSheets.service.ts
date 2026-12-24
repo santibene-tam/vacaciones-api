@@ -19,7 +19,10 @@ class GoogleSheetsService {
     // Authenticate using service account with read/write access
     const auth = new google.auth.GoogleAuth({
       keyFile: config.googleServiceAccountKeyPath,
-      scopes: ['https://www.googleapis.com/auth/spreadsheets'], // Full read/write access
+      scopes: [
+        'https://www.googleapis.com/auth/spreadsheets',
+        'https://www.googleapis.com/auth/calendar.events',
+      ],
     });
 
     this.sheets = google.sheets({ version: 'v4', auth });
@@ -115,7 +118,14 @@ class GoogleSheetsService {
   // ==================== HOLIDAY REQUESTS METHODS ====================
 
   /**
-   * Parse a row from the Solicitudes sheet into a HolidayRequest object
+   * Parse a row from the Solicitudes sheet into a HolidayRequest object.
+   *
+   * Columnas (A–Z):
+   *  - V/W (21/22): cancelledAt / cancelledBy — soft-cancel (ya existente).
+   *  - X/Y (23/24): editedAt / editedBy — nullable.
+   *  - Z   (25):    calendarEventId — ID del evento en Google Calendar
+   *                 creado al aprobarse. Filas viejas sin esta columna
+   *                 quedan con undefined.
    */
   private parseRequestRow(row: string[]): HolidayRequest {
     return {
@@ -148,11 +158,14 @@ class GoogleSheetsService {
       updatedAt: row[20] || '',
       cancelledAt: row[21] || undefined,
       cancelledBy: row[22] || undefined,
+      editedAt: row[23] || undefined,
+      editedBy: row[24] || undefined,
+      calendarEventId: row[25] || undefined,
     };
   }
 
   /**
-   * Convert a HolidayRequest object to a row array for the sheet
+   * Convert a HolidayRequest object to a row array for the sheet (A–Z).
    */
   private requestToRow(request: HolidayRequest): (string | number)[] {
     return [
@@ -179,6 +192,9 @@ class GoogleSheetsService {
       request.updatedAt,
       request.cancelledAt || '',
       request.cancelledBy || '',
+      request.editedAt || '',
+      request.editedBy || '',
+      request.calendarEventId || '',
     ];
   }
 
@@ -187,7 +203,7 @@ class GoogleSheetsService {
    */
   async getAllRequests(): Promise<HolidayRequest[]> {
     try {
-      const range = `${config.googleRequestsTabName}!A2:W`; // Skip header row, updated to column U for new fields
+      const range = `${config.googleRequestsTabName}!A2:Z`; // Skip header; A–Z incluye calendarEventId
 
       const response = await this.sheets.spreadsheets.values.get({
         spreadsheetId: config.googleSheetsId,
@@ -245,7 +261,7 @@ class GoogleSheetsService {
    */
   async createRequest(request: HolidayRequest): Promise<HolidayRequest> {
     try {
-      const range = `${config.googleRequestsTabName}!A:W`;
+      const range = `${config.googleRequestsTabName}!A:Z`;
       const row = this.requestToRow(request);
 
       await this.sheets.spreadsheets.values.append({
@@ -283,7 +299,7 @@ class GoogleSheetsService {
 
       // Row index + 2 (1 for header, 1 for 0-based to 1-based)
       const rowNumber = rowIndex + 2;
-      const range = `${config.googleRequestsTabName}!A${rowNumber}:W${rowNumber}`;
+      const range = `${config.googleRequestsTabName}!A${rowNumber}:Z${rowNumber}`;
       const row = this.requestToRow(updatedRequest);
 
       await this.sheets.spreadsheets.values.update({
@@ -304,10 +320,16 @@ class GoogleSheetsService {
   }
 
   /**
-   * Update employee's days taken after a request is approved
+   * Update employee's days taken after a request is approved OR edited.
+   *
+   * Los deltas pueden ser **negativos** cuando se edita una solicitud APPROVED
+   * y baja la cantidad de días (p.ej. 10 → 5 días descuenta −5 del daysTaken
+   * y suma 5 al daysRemaining). No se hace clamping a 0: el llamador debe
+   * haber validado el saldo (via self-exclude) antes de invocar esto.
+   *
    * @param employeeEmail - Employee's email
-   * @param currentPeriodDays - Days to add to current period
-   * @param nextPeriodDays - Days to add to next period
+   * @param currentPeriodDays - Delta a sumar al período actual (puede ser < 0)
+   * @param nextPeriodDays - Delta a sumar al período siguiente (puede ser < 0)
    */
   async updateEmployeeDaysTaken(
     employeeEmail: string,
@@ -333,6 +355,29 @@ class GoogleSheetsService {
       // Calculate new values for next period
       const newDaysTakenNextPeriod = employee.daysTakenNextPeriod + nextPeriodDays;
       const newDaysRemainingNextPeriod = employee.daysRemainingNextPeriod - nextPeriodDays;
+
+      // Defensivo: si algún saldo quedaría negativo, logueamos. No bloqueamos
+      // (el caller es responsable de validar el saldo con self-exclude antes
+      // de invocar esto); esto permite que RR. HH. corrija manualmente.
+      if (
+        newDaysTaken < 0 ||
+        newDaysRemaining < 0 ||
+        newDaysTakenNextPeriod < 0 ||
+        newDaysRemainingNextPeriod < 0
+      ) {
+        logger.warn(
+          {
+            employeeEmail,
+            currentPeriodDays,
+            nextPeriodDays,
+            newDaysTaken,
+            newDaysRemaining,
+            newDaysTakenNextPeriod,
+            newDaysRemainingNextPeriod,
+          },
+          'updateEmployeeDaysTaken produjo un saldo negativo — revisar invariantes del caller'
+        );
+      }
 
       // Row number (+ 2 for header and 0-based index)
       const rowNumber = employeeIndex + 2;
@@ -502,7 +547,7 @@ class GoogleSheetsService {
   // ==================== LEAVES METHODS ====================
 
   /**
-   * Parsea una fila de la pestaña Solicitudes_Licencias (columnas A–X).
+   * Parsea una fila de la pestaña Solicitudes_Licencias (columnas A–Y).
    *
    * - Columna S (createdBy): fallback al employeeEmail en registros viejos sin
    *   esa columna, para que las licencias previas al feature sigan mostrándose
@@ -510,8 +555,9 @@ class GoogleSheetsService {
    * - Columnas T/U/V (startTime/endTime/hours): solo para ausencias por horas
    *   (unit === 'horas'). En registros por día quedan vacíos; aquí se omiten
    *   del objeto para no poblar campos opcionales con strings vacíos.
-   * - Columnas W/X (editedAt/editedBy): nullable. Se completan solo si el
-   *   registro fue editado alguna vez vía `PUT /api/leaves/:id`.
+   * - Columnas W/X (editedAt/editedBy): nullable.
+   * - Columna Y (calendarEventId): ID del evento publicado en Google Calendar
+   *   al pasar a APPROVED. Undefined en filas viejas o licencias no APPROVED.
    */
   private parseLeaveRow(row: string[]): LeaveRequest {
     const employeeEmail = row[2] || '';
@@ -553,11 +599,12 @@ class GoogleSheetsService {
       }),
       editedAt: row[22] || undefined,
       editedBy: row[23] || undefined,
+      calendarEventId: row[24] || undefined,
     };
   }
 
   /**
-   * Serializa un LeaveRequest a fila de la hoja (A–X).
+   * Serializa un LeaveRequest a fila de la hoja (A–Y).
    */
   private leaveToRow(leave: LeaveRequest): (string | number)[] {
     return [
@@ -585,12 +632,13 @@ class GoogleSheetsService {
       leave.hours !== undefined ? leave.hours : '',
       leave.editedAt || '',
       leave.editedBy || '',
+      leave.calendarEventId || '',
     ];
   }
 
   async getAllLeaveRequests(): Promise<LeaveRequest[]> {
     try {
-      const range = `${config.googleLeavesTabName}!A2:X`;
+      const range = `${config.googleLeavesTabName}!A2:Y`;
       const response = await this.sheets.spreadsheets.values.get({
         spreadsheetId: config.googleSheetsId,
         range,
@@ -635,7 +683,7 @@ class GoogleSheetsService {
 
   async createLeaveRequest(leave: LeaveRequest): Promise<LeaveRequest> {
     try {
-      const range = `${config.googleLeavesTabName}!A:X`;
+      const range = `${config.googleLeavesTabName}!A:Y`;
       const row = this.leaveToRow(leave);
       await this.sheets.spreadsheets.values.append({
         spreadsheetId: config.googleSheetsId,
@@ -659,7 +707,7 @@ class GoogleSheetsService {
         throw new Error(`Leave request ${id} not found`);
       }
       const rowNumber = rowIndex + 2;
-      const range = `${config.googleLeavesTabName}!A${rowNumber}:X${rowNumber}`;
+      const range = `${config.googleLeavesTabName}!A${rowNumber}:Y${rowNumber}`;
       const row = this.leaveToRow(updated);
       await this.sheets.spreadsheets.values.update({
         spreadsheetId: config.googleSheetsId,

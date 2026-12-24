@@ -10,6 +10,7 @@ import {
   rejectRequest,
   getApprovedRequests,
   deleteRequest,
+  editRequest,
 } from '../controllers/requests.controller';
 
 const router = Router();
@@ -43,5 +44,8 @@ router.put('/:id/reject', rejectRequest);
 
 // Delete a request
 router.put('/:id/delete', deleteRequest);
+
+// Edit a request — va al final para no capturar /:id/approve|reject|delete.
+router.put('/:id', editRequest);
 
 export default router;

@@ -1,14 +1,18 @@
 import googleSheetsService from './googleSheets.service';
+import calendarService from './calendar.service';
 import logger from '../utils/logger';
 import {
   HolidayRequest,
   CreateHolidayRequestInput,
+  UpdateHolidayRequestInput,
   ApprovalAction,
   RequestStatus,
   ApprovalStatus,
   ApproverInfo,
   CancelErrorCode,
   CancelRequestError,
+  EditRequestError,
+  EditRequestErrorCode,
 } from '../types';
 import {
   calculateBusinessDays,
@@ -276,6 +280,19 @@ class RequestsService {
       request.currentApprover = '';
       request.updatedAt = now;
 
+      // Publicar en Google Calendar. Fail-open: si no se puede crear el evento
+      // (calendar deshabilitado, red caída, etc.) el service devuelve null y
+      // la aprobación sigue adelante sin eventId. No bloquea al empleado.
+      const eventId = await calendarService.createEvent({
+        summary: `Vacaciones ${request.employeeName}`,
+        startDate: request.startDate,
+        endDate: request.endDate,
+        description: `Solicitud ${request.id}\nEmpleado: ${request.employeeEmail}`,
+      });
+      if (eventId) {
+        request.calendarEventId = eventId;
+      }
+
       await googleSheetsService.updateRequest(requestId, request);
 
       // Update employee's days taken for both periods
@@ -292,6 +309,7 @@ class RequestsService {
           totalDays: request.totalDays,
           currentPeriodDays: request.currentPeriodDays,
           nextPeriodDays: request.nextPeriodDays,
+          calendarEventId: eventId,
         },
         'Request fully approved, employee days updated'
       );
@@ -495,6 +513,287 @@ class RequestsService {
     );
 
     return cancelled;
+  }
+
+  /**
+   * Edita una solicitud de vacaciones existente (merge + re-validación completa).
+   *
+   * Reglas (ver spec `spec-vacaciones-edit.md` §1):
+   *  - REJECTED | CANCELLED → `NOT_EDITABLE`.
+   *  - APPROVED → solo RR. HH. (`APPROVED_NEEDS_HR` si no).
+   *  - PENDING con aprobación parcial → solo RR. HH. (`PARTIAL_APPROVAL_NEEDS_HR`).
+   *  - Cualquier otro caso: dueño o RR. HH.
+   *  - Dueño bloqueado si la solicitud ya comenzó; RR. HH. bypassa.
+   *  - El `status` nunca cambia como efecto directo del edit.
+   *  - Si RR. HH. edita una PENDING con aprobación parcial, la cadena se
+   *    resetea: approver1/2/3 vuelven a PENDING con date vacía, y
+   *    `currentApprover` vuelve al approver1 (snapshot histórico; no re-fetch).
+   *  - Validación completa re-corrida sobre el merge (formato, rango, días
+   *    hábiles > 0, períodos current/next, saldo con self-exclude, overlap
+   *    con self-exclude).
+   *  - Si la solicitud era APPROVED y el edit cambia los días, ajusta el
+   *    saldo del empleado (delta posiblemente negativo). Si la actualización
+   *    del saldo falla, se hace rollback a la fila original.
+   */
+  async editRequest(
+    id: string,
+    patch: UpdateHolidayRequestInput,
+    actorEmail: string
+  ): Promise<HolidayRequest> {
+    const request = await googleSheetsService.getRequestById(id);
+    if (!request) {
+      throw new EditRequestError(
+        EditRequestErrorCode.NOT_FOUND,
+        'Solicitud no encontrada'
+      );
+    }
+
+    if (
+      request.status === RequestStatus.REJECTED ||
+      request.status === RequestStatus.CANCELLED
+    ) {
+      throw new EditRequestError(
+        EditRequestErrorCode.NOT_EDITABLE,
+        `No se puede editar una solicitud ${request.status.toLowerCase()}`
+      );
+    }
+
+    const actor = normalizeEmail(actorEmail);
+    const owner = normalizeEmail(request.employeeEmail);
+    const isOwner = actor === owner;
+    const isRRHH = await googleSheetsService.isRRHH(actorEmail);
+
+    // APPROVED → solo RR. HH.
+    if (request.status === RequestStatus.APPROVED && !isRRHH) {
+      throw new EditRequestError(
+        EditRequestErrorCode.APPROVED_NEEDS_HR,
+        'Las vacaciones aprobadas solo las puede editar RR. HH.'
+      );
+    }
+    // PENDING con aprobación parcial → solo RR. HH.
+    if (
+      request.status === RequestStatus.PENDING &&
+      this.hasPartialApproval(request) &&
+      !isRRHH
+    ) {
+      throw new EditRequestError(
+        EditRequestErrorCode.PARTIAL_APPROVAL_NEEDS_HR,
+        'Un aprobador ya actuó; contactá a RR. HH. para editar'
+      );
+    }
+    if (!isOwner && !isRRHH) {
+      throw new EditRequestError(
+        EditRequestErrorCode.NOT_OWNER,
+        'No podés editar una solicitud que no es tuya'
+      );
+    }
+    // Dueño no puede editar una ya iniciada; RR. HH. sí.
+    if (!isRRHH && !isDateAfterTodayInBuenosAires(request.startDate)) {
+      throw new EditRequestError(
+        EditRequestErrorCode.ALREADY_STARTED,
+        'La solicitud ya comenzó; contactá a RR. HH.'
+      );
+    }
+
+    // --- Merge ---
+    const nextStart = patch.startDate ?? request.startDate;
+    const nextEnd = patch.endDate ?? request.endDate;
+
+    // --- Validación estructural ---
+    if (!isValidDateRange(nextStart, nextEnd)) {
+      throw new EditRequestError(
+        EditRequestErrorCode.INVALID_DATE_RANGE,
+        'Fechas en DD/MM/YYYY; endDate >= startDate'
+      );
+    }
+
+    // Solo el dueño está sujeto a "no en el pasado" sobre el nuevo rango.
+    // RR. HH. puede cargar fechas en el pasado (correcciones retroactivas).
+    if (!isRRHH) {
+      const today = new Date();
+      today.setHours(0, 0, 0, 0);
+      if (parseDate(nextStart) < today) {
+        throw new EditRequestError(
+          EditRequestErrorCode.INVALID_DATE_RANGE,
+          'No podés mover la solicitud al pasado'
+        );
+      }
+    }
+
+    const totalDays = calculateBusinessDays(nextStart, nextEnd);
+    if (totalDays <= 0) {
+      throw new EditRequestError(
+        EditRequestErrorCode.INVALID_DATE_RANGE,
+        'La solicitud debe incluir al menos un día hábil'
+      );
+    }
+
+    const split = splitDateRangeByPeriod(nextStart, nextEnd);
+    if (split.otherPeriodDays > 0) {
+      throw new EditRequestError(
+        EditRequestErrorCode.OUT_OF_PERIODS,
+        'Las fechas caen fuera del período actual y el próximo'
+      );
+    }
+
+    // --- Saldo del empleado con self-exclude ---
+    const employee = await googleSheetsService.getEmployeeByEmail(request.employeeEmail);
+    if (!employee) {
+      throw new Error('Employee not found');
+    }
+
+    // Si esta misma solicitud está APPROVED, sus días ya están sumados a
+    // daysTaken. Para evaluar disponibilidad, los "liberamos" temporalmente.
+    const liberatedCurrent =
+      request.status === RequestStatus.APPROVED ? request.currentPeriodDays : 0;
+    const liberatedNext =
+      request.status === RequestStatus.APPROVED ? request.nextPeriodDays : 0;
+    const availableCurrent = employee.daysRemaining + liberatedCurrent;
+    const availableNext = employee.daysRemainingNextPeriod + liberatedNext;
+
+    if (split.currentPeriodDays > availableCurrent) {
+      throw new EditRequestError(
+        EditRequestErrorCode.INSUFFICIENT_DAYS_CURRENT,
+        `Días insuficientes en período actual. Solicitado: ${split.currentPeriodDays}, disponible: ${availableCurrent}`
+      );
+    }
+    if (split.nextPeriodDays > availableNext) {
+      throw new EditRequestError(
+        EditRequestErrorCode.INSUFFICIENT_DAYS_NEXT,
+        `Días insuficientes en próximo período. Solicitado: ${split.nextPeriodDays}, disponible: ${availableNext}`
+      );
+    }
+
+    // --- Overlap con self-exclude ---
+    const existing = await googleSheetsService.getRequestsByEmployee(request.employeeEmail);
+    const others = existing.filter((r) => r.id !== id);
+    if (this.checkDateOverlap(nextStart, nextEnd, others)) {
+      throw new EditRequestError(
+        EditRequestErrorCode.OVERLAP,
+        'La solicitud se solapa con otra pendiente o aprobada'
+      );
+    }
+
+    // --- Detectar cambios reales ---
+    const didChange =
+      nextStart !== request.startDate ||
+      nextEnd !== request.endDate ||
+      totalDays !== request.totalDays ||
+      split.currentPeriodDays !== request.currentPeriodDays ||
+      split.nextPeriodDays !== request.nextPeriodDays;
+
+    if (!didChange) {
+      throw new EditRequestError(
+        EditRequestErrorCode.NO_FIELDS_TO_UPDATE,
+        'No hay cambios para aplicar'
+      );
+    }
+
+    const now = formatTimestamp(new Date());
+
+    // --- Reset de cadena si RR. HH. editó una PENDING con aprobación parcial ---
+    const needsChainReset =
+      request.status === RequestStatus.PENDING &&
+      this.hasPartialApproval(request) &&
+      isRRHH;
+
+    const nextApprover1: ApproverInfo = needsChainReset
+      ? { ...request.approver1, status: ApprovalStatus.PENDING, date: '' }
+      : request.approver1;
+    const nextApprover2: ApproverInfo = needsChainReset
+      ? {
+          ...request.approver2,
+          status: request.approver2.email
+            ? ApprovalStatus.PENDING
+            : ApprovalStatus.NOT_REQUIRED,
+          date: '',
+        }
+      : request.approver2;
+    const nextApprover3: ApproverInfo = needsChainReset
+      ? {
+          ...request.approver3,
+          status: request.approver3.email
+            ? ApprovalStatus.PENDING
+            : ApprovalStatus.NOT_REQUIRED,
+          date: '',
+        }
+      : request.approver3;
+    const nextCurrentApprover = needsChainReset
+      ? nextApprover1.email
+      : request.currentApprover;
+
+    const updated: HolidayRequest = {
+      ...request,
+      startDate: nextStart,
+      endDate: nextEnd,
+      totalDays,
+      currentPeriodDays: split.currentPeriodDays,
+      nextPeriodDays: split.nextPeriodDays,
+      currentApprover: nextCurrentApprover,
+      approver1: nextApprover1,
+      approver2: nextApprover2,
+      approver3: nextApprover3,
+      updatedAt: now,
+      editedAt: now,
+      editedBy: actor,
+    };
+
+    // --- Escritura atómica (snapshot + rollback on balance failure) ---
+    // Orden: 1) escribir la fila con nuevas fechas, 2) ajustar saldo si APPROVED.
+    // Si el saldo falla, restaurar la fila vieja y propagar el error.
+    // `request` ya es el snapshot previo; lo usamos como fallback.
+    const saved = await googleSheetsService.updateRequest(id, updated);
+
+    if (request.status === RequestStatus.APPROVED) {
+      const deltaCurrent = split.currentPeriodDays - request.currentPeriodDays;
+      const deltaNext = split.nextPeriodDays - request.nextPeriodDays;
+      if (deltaCurrent !== 0 || deltaNext !== 0) {
+        try {
+          await googleSheetsService.updateEmployeeDaysTaken(
+            request.employeeEmail,
+            deltaCurrent,
+            deltaNext
+          );
+        } catch (balanceError) {
+          // Rollback: volver a escribir la fila original.
+          try {
+            await googleSheetsService.updateRequest(id, request);
+            logger.warn(
+              { requestId: id, actor, balanceError },
+              'Edit rolled back: balance update failed, request row restored'
+            );
+          } catch (rollbackError) {
+            logger.error(
+              { requestId: id, actor, balanceError, rollbackError },
+              'CRITICAL: edit applied but balance failed AND rollback failed. Sheet is inconsistent.'
+            );
+          }
+          throw balanceError;
+        }
+      }
+
+      // Sincronizar el evento del calendario con las nuevas fechas.
+      // Fail-open: si falla, se loguea y sigue. La fila de Sheets ya está
+      // consistente; el evento puede quedar desactualizado puntualmente.
+      await calendarService.updateEvent(request.calendarEventId, {
+        startDate: nextStart,
+        endDate: nextEnd,
+      });
+    }
+
+    logger.info(
+      {
+        requestId: id,
+        actor,
+        role: isRRHH ? 'rrhh' : 'owner',
+        prevStatus: request.status,
+        resetChain: needsChainReset,
+        wasApproved: request.status === RequestStatus.APPROVED,
+      },
+      'Holiday request edited'
+    );
+
+    return saved;
   }
 }
 

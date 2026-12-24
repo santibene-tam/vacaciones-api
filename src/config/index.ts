@@ -18,6 +18,11 @@ interface Config {
   googleRequestsTabName: string;
   googleLeavesTabName: string;
   googleServiceAccountKeyPath: string;
+  // ID del calendario compartido donde se publican vacaciones, licencias y
+  // ausencias. Debe estar compartido con la Service Account con permiso
+  // "Hacer cambios en los eventos". Si queda vacío, los services del calendario
+  // operan en modo no-op (loggean warning y no crean/borran eventos).
+  googleCalendarId: string;
   allowedOrigins: string[];
   logLevel: string;
   // API keys for AI agents (comma-separated)
@@ -42,6 +47,7 @@ const config: Config = {
   googleServiceAccountKeyPath:
     process.env.GOOGLE_SERVICE_ACCOUNT_KEY_PATH ||
     path.join(__dirname, '../../service-account-key.json'),
+  googleCalendarId: process.env.GOOGLE_CALENDAR_ID || '',
   allowedOrigins: process.env.ALLOWED_ORIGINS
     ? process.env.ALLOWED_ORIGINS.split(',')
     : ['http://localhost:3000'],
